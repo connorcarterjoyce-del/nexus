@@ -1,5 +1,6 @@
 // NEXUS — personal assistant. Free Hugging Face models on-device, Google apps, Obsidian memory via Drive.
-import * as chrono from 'https://cdn.jsdelivr.net/npm/chrono-node@2.10.3/+esm';
+let chrono = null; // date parsing, loaded in the background so a slow network can't stop the app starting
+import('https://cdn.jsdelivr.net/npm/chrono-node@2.10.3/+esm').then((m) => (chrono = m)).catch((e) => console.warn('chrono', e));
 import * as G from './google.js';
 
 /* ============================== basics ============================== */
@@ -35,7 +36,9 @@ const db = await new Promise((res, rej) => {
     if (!has('kv')) d.createObjectStore('kv');
     if (!has('docs')) d.createObjectStore('docs', { keyPath: 'id' }); // chunks of the user's own vault notes, for search
   };
-  r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+  r.onsuccess = () => { const d = r.result; d.onversionchange = () => { d.close(); location.reload(); }; res(d); };
+  r.onerror = () => rej(r.error);
+  r.onblocked = () => window.__nexusBoot?.('Nexus is open somewhere else on this device (another tab or app) with an older version. Close it, then tap Reload.');
 });
 const tx = (store, mode, fn) => new Promise((res, rej) => {
   const t = db.transaction(store, mode), s = t.objectStore(store); const out = fn(s);
@@ -421,6 +424,7 @@ const NEEDS_MODEL = () => (dry() ? `I'd need a brain for that. Load one in Model
 const NEEDS_GOOGLE = () => (G.isConfigured() ? 'Google isn\'t connected. Tap "Google" to sign in, then ask again.' : 'Google isn\'t set up yet. Add your Google Client ID in Settings (the guide explains how), then connect.');
 
 function parseWhen(text, ref = new Date()) {
+  if (!chrono) return null;
   const r = chrono.en.GB.parse(text, ref, { forwardDate: true })[0];
   if (!r) return null;
   const start = r.start.date();
@@ -1584,4 +1588,5 @@ updateModelLabel();
 if (LS.nxAutoLoad === 'on' && LS.nxModelId && !gemOn()) { // with Gemini on, the on-device model isn't needed
   loadModel(MODELS.find((m) => m.id === LS.nxModelId) || { id: LS.nxModelId, dtype: { gpu: 'q4f16', cpu: 'q4' } });
 }
+window.__nexusReady = true;
 if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});

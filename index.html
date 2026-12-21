@@ -205,6 +205,30 @@ label.tg input{width:20px;height:20px;accent-color:var(--accent)}
 
 <dialog id="sheet"><div class="sh"><h2 id="shT"></h2><button class="ib" id="shX" title="Close"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button></div><div class="sb" id="shB"></div></dialog>
 <div id="toast" role="status"></div>
+<script>
+// Start-up safety net: if anything stops Nexus loading, say so on screen with a way out.
+(function () {
+  var errs = [];
+  function show(msg) {
+    if (window.__nexusReady || document.getElementById('bootErr')) return;
+    var d = document.createElement('div'); d.id = 'bootErr';
+    d.style.cssText = 'position:fixed;inset:auto 12px 12px 12px;z-index:99;background:#1b0d12;border:1px solid #ff7b7b;color:#ffd6d6;padding:14px;border-radius:14px;font:14px system-ui;line-height:1.45';
+    d.innerHTML = '<b>Nexus couldn\'t start.</b><div style="margin:6px 0;opacity:.9;word-break:break-word">' + String(msg).replace(/[<>&]/g, '') + '</div>' +
+      '<button onclick="location.reload()" style="margin-right:8px;padding:8px 12px;border-radius:9px;border:0;background:#5fe3f5;color:#03202a;font-weight:600">Reload</button>' +
+      '<button id="bootReset" style="padding:8px 12px;border-radius:9px;border:1px solid #ff7b7b;background:none;color:#ffd6d6">Repair app</button>';
+    document.body.appendChild(d);
+    document.getElementById('bootReset').onclick = async function () {
+      try { (await navigator.serviceWorker.getRegistrations()).forEach(function (r) { r.unregister(); }); } catch (e) {}
+      try { (await caches.keys()).forEach(function (k) { caches.delete(k); }); } catch (e) {}
+      location.reload();
+    };
+  }
+  window.__nexusBoot = show;
+  window.addEventListener('error', function (e) { errs.push(e.message || (e.target && e.target.src) || 'error'); if (!window.__nexusReady) show(errs.join(' | ')); }, true);
+  window.addEventListener('unhandledrejection', function (e) { errs.push(String(e.reason && e.reason.message || e.reason)); if (!window.__nexusReady) show(errs.join(' | ')); });
+  setTimeout(function () { if (!window.__nexusReady) show(errs.length ? errs.join(' | ') : 'It is taking too long to start. Check your internet connection, close any other Nexus windows, then tap Reload.'); }, 12000);
+})();
+</script>
 <script type="module" src="app.js"></script>
 </body>
 </html>
