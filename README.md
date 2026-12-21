@@ -69,7 +69,15 @@ To get the Drive copy into a vault on another device, pick one:
 
 The Drive folder name can be changed in Settings → Obsidian vault.
 
-## 4. Pick a model
+## 4. Give it a brain (recommended): Gemini
+
+For natural, JARVIS-style conversation, Nexus uses Google's Gemini (free tier):
+1. Go to **aistudio.google.com/apikey**, sign in, and click **Create API key**.
+2. Copy the key, open Nexus → Settings → **Brain**, paste it, and tap **Test**.
+
+Gemini then holds the conversation and decides when to check your calendar, email, tasks, Drive, weather and memory. It also creates events, tasks, notes, reminders and email drafts when you ask. It never sends email by itself: you tap Send. It quietly remembers useful things you mention (saved to Obsidian) and gives you a short briefing the first time you open Nexus each day (switch this off in Settings). With a key, your messages go to Google's Gemini service; without one, everything stays on-device using the small models below.
+
+## 5. On-device models (no key)
 
 Tap **Models**:
 

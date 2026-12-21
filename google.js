@@ -176,6 +176,7 @@ export async function driveSearch(text, max = 6) {
   const r = await api(`${D}?${qs({ q, pageSize: max, orderBy: 'modifiedTime desc', fields: 'files(id,name,mimeType,modifiedTime,webViewLink)' })}`);
   return (r.files || []).map((f) => ({ ...f, modified: new Date(f.modifiedTime) }));
 }
+export const driveGet = (id) => api(`${D}/${id}?fields=id,name,mimeType,webViewLink`);
 export async function driveRecent(max = 6) {
   const r = await api(`${D}?${qs({ q: "trashed=false and mimeType!='application/vnd.google-apps.folder'", pageSize: max, orderBy: 'viewedByMeTime desc', fields: 'files(id,name,mimeType,modifiedTime,webViewLink)' })}`);
   return (r.files || []).map((f) => ({ ...f, modified: new Date(f.modifiedTime) }));
