@@ -643,7 +643,7 @@ function showReply(r) {
 
 /* ============================== Gemini brain (JARVIS mode) ============================== */
 // When a Gemini API key is set, Gemini holds the conversation and decides which of Connor's apps to use.
-const GEM = { convo: [], models: ['gemini-flash-latest', 'gemini-2.5-flash', 'gemini-2.0-flash'] };
+const GEM = { convo: [] };
 const gemKey = () => LS.nxGeminiKey || '';
 const gemOn = () => !!gemKey();
 const iso = (d) => d.toISOString();
@@ -758,18 +758,48 @@ ${mem || '(nothing yet)'}
 ${rem ? `\nUpcoming reminders:\n${rem}` : ''}`;
 }
 
+// Pick models that exist for this key: fast "lite" models first (quick replies, rarely overloaded on the free tier),
+// then full Flash models. Busy or missing models are skipped for 10 minutes.
+const gemCool = {};
+async function gemModels() {
+  try {
+    const c = JSON.parse(LS.nxGemModels || 'null');
+    if (c && Date.now() - c.at < 864e5) return c.list;
+  } catch {}
+  let names = [];
+  try {
+    const j = await (await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=200', { headers: { 'x-goog-api-key': gemKey() } })).json();
+    names = (j.models || []).filter((m) => m.supportedGenerationMethods?.includes('generateContent')).map((m) => m.name.replace('models/', ''));
+  } catch {}
+  const ver = (n) => parseFloat((n.match(/gemini-(\d+(?:\.\d+)?)/) || [])[1] || 0);
+  const pick = (re) => names.filter((n) => re.test(n)).sort((a, b) => ver(b) - ver(a));
+  const lite = [...pick(/^gemini-\d+(\.\d+)?-flash-lite$/), ...pick(/^gemini-flash-lite-latest$/), ...pick(/^gemini-\d+(\.\d+)?-flash-lite-preview$/)];
+  const flash = [...pick(/^gemini-\d+(\.\d+)?-flash$/), ...pick(/^gemini-flash-latest$/), ...pick(/^gemini-\d+(\.\d+)?-flash-preview$/)];
+  let list = LS.nxGemSmart === 'on' ? [...flash, ...lite] : [...lite, ...flash];
+  if (!list.length) list = ['gemini-flash-lite-latest', 'gemini-flash-latest'];
+  LS.nxGemModels = JSON.stringify({ at: Date.now(), list });
+  return list;
+}
 async function gemCall(body) {
   let lastErr;
-  const order = LS.nxGeminiModel ? [LS.nxGeminiModel, ...GEM.models.filter((m) => m !== LS.nxGeminiModel)] : GEM.models;
-  for (const m of order) {
-    const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': gemKey() }, body: JSON.stringify(body) });
-    if (r.ok) { if (LS.nxGeminiModel !== m) LS.nxGeminiModel = m; return r.json(); }
-    let msg = r.status + ''; try { msg = (await r.json()).error?.message || msg; } catch {}
-    lastErr = new Error(msg);
-    if (r.status === 400 && /API key/i.test(msg)) throw new Error('Your Gemini API key was rejected. Check it in Settings.');
-    if (r.status !== 404 && r.status !== 400) throw lastErr; // only fall through for unknown models
+  const list = await gemModels();
+  const order = list.filter((m) => !(gemCool[m] > Date.now()));
+  for (const m of (order.length ? order : list)) {
+    const ctl = new AbortController(); const timer = setTimeout(() => ctl.abort(), /lite/.test(m) ? 20000 : 12000);
+    try {
+      const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`, { signal: ctl.signal, method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': gemKey() }, body: JSON.stringify(body) });
+      if (r.ok) { LS.nxGeminiModel = m; return r.json(); }
+      let msg = r.status + ''; try { msg = (await r.json()).error?.message || msg; } catch {}
+      lastErr = new Error(msg);
+      if (/API key/i.test(msg) && (r.status === 400 || r.status === 403)) throw new Error('Your Gemini API key was rejected. Check it in Settings.');
+      gemCool[m] = Date.now() + (r.status === 404 ? 864e5 : 10 * 6e4); // busy (503), rate-limited (429) or gone (404): try the next one
+      if (r.status === 404) LS.removeItem('nxGemModels');
+    } catch (e) {
+      if (/key/i.test(e.message)) throw e;
+      lastErr = e.name === 'AbortError' ? new Error(`${m} took too long`) : e; gemCool[m] = Date.now() + 5 * 6e4;
+    } finally { clearTimeout(timer); }
   }
-  throw lastErr;
+  throw new Error('Gemini is very busy right now (' + (lastErr?.message || 'no model answered') + ')');
 }
 
 // One conversational turn: Gemini may call tools several times before answering.
@@ -835,7 +865,12 @@ async function ask(text, prefill = false) {
   try {
     if (gemOn()) {
       try { const r = await jarvis(text); showReply(r); return; }
-      catch (e) { console.warn(e); toast('Gemini: ' + e.message, 6000); if (/key/i.test(e.message)) { showReply(reply(e.message)); return; } }
+      catch (e) {
+        console.warn(e);
+        const r0 = await respond(text); // app shortcuts (calendar, email, reminders…) still work without Gemini
+        if (!r0.stream) { showReply(r0); return; }
+        showReply(reply(/key/i.test(e.message) ? e.message : (dry() ? "My apologies — Google's Gemini servers are rather overwhelmed at the moment. Do try me again in a minute." : 'Gemini is busy right now. Please try again in a minute.'))); return;
+      }
     }
     const r = await respond(text);
     if (r.stream) {
@@ -1127,6 +1162,7 @@ function renderSettings() {
     <p class="help">For proper JARVIS-style conversation, add a free Gemini API key (get one at <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener" style="color:var(--accent)">aistudio.google.com/apikey</a>). Your messages then go to Google's Gemini. Without a key, Nexus uses the small on-device model.</p>
     <div class="row"><input class="field" id="sGem" type="password" autocomplete="off" placeholder="Gemini API key (AIza…)" value="${esc(LS.nxGeminiKey || '')}" style="flex:1"><button class="btn" id="sGemTest">Test</button></div>
     <div class="small">${gemOn() ? 'Gemini is on' + (LS.nxGeminiModel ? ' (' + esc(LS.nxGeminiModel) + ')' : '') : 'Gemini is off'}</div>
+    <label class="tg">Prefer the smarter Gemini model (slower, sometimes busy)<input type="checkbox" id="sGemSmart" ${LS.nxGemSmart === 'on' ? 'checked' : ''}></label>
     <label class="tg">Daily briefing when I open Nexus<input type="checkbox" id="sBrief" ${LS.nxBriefing !== 'off' ? 'checked' : ''}></label>
     <div class="sec">Google</div>
     <p class="help">Gmail, Calendar, Drive &amp; Docs and Tasks. Nexus only reads, drafts and adds. Emails are never sent unless you tap Send. (Google Keep has no public API, so reminders go to Google Tasks.)</p>
@@ -1161,8 +1197,9 @@ function renderSettings() {
   b.querySelector('#sHands').onchange = (e) => (LS.nxHands = e.target.checked ? 'on' : 'off');
   save('#sCity', 'nxCity', () => weather(true));
   save('#sCid', 'nxClientId');
-  b.querySelector('#sGem').onchange = (e) => { LS.nxGeminiKey = e.target.value.trim(); GEM.convo = []; renderSettings(); };
+  b.querySelector('#sGem').onchange = (e) => { LS.nxGeminiKey = e.target.value.trim(); LS.removeItem('nxGemModels'); GEM.convo = []; renderSettings(); };
   b.querySelector('#sGemTest').onclick = async () => { LS.nxGeminiKey = b.querySelector('#sGem').value.trim(); try { await gemCall({ contents: [{ role: 'user', parts: [{ text: 'Say OK' }] }] }); toast('Gemini works (' + LS.nxGeminiModel + ')'); } catch (e) { toast('Gemini: ' + e.message, 6000); } renderSettings(); };
+  b.querySelector('#sGemSmart').onchange = (e) => { LS.nxGemSmart = e.target.checked ? 'on' : 'off'; LS.removeItem('nxGemModels'); };
   b.querySelector('#sBrief').onchange = (e) => (LS.nxBriefing = e.target.checked ? 'on' : 'off'); save('#sVault', 'nxVaultName', () => G.resetFolderCache());
   b.querySelector('#sAuto').onchange = (e) => (LS.nxAutoMem = e.target.checked ? 'on' : 'off');
   b.querySelector('#sVoice').onchange = (e) => { voiceOn = e.target.checked; LS.nxVoice = voiceOn ? 'on' : 'off'; updateVoice(); };
@@ -1217,7 +1254,7 @@ seedConvo(turns);
 setInterval(() => scheduleSync(0), 5 * 6e4);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) scheduleSync(500); });
 updateModelLabel();
-if (LS.nxAutoLoad === 'on' && LS.nxModelId) {
+if (LS.nxAutoLoad === 'on' && LS.nxModelId && !gemOn()) { // with Gemini on, the on-device model isn't needed
   loadModel(MODELS.find((m) => m.id === LS.nxModelId) || { id: LS.nxModelId, dtype: { gpu: 'q4f16', cpu: 'q4' } });
 }
 if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
