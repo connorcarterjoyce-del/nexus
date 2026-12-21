@@ -18,13 +18,36 @@ const listeners = new Set();
 export const onAuthChange = (fn) => listeners.add(fn);
 const emit = () => listeners.forEach((f) => f(isConnected()));
 
-export const clientId = () => localStorage.nxClientId || '';
+// Connor's Nexus sign-in ID (public, not a secret); can be overridden in Settings.
+const DEFAULT_CLIENT_ID = '1058948629191-gc5sorgbehkh6q63qddjsjlc6ecrttn5.apps.googleusercontent.com';
+export const clientId = () => localStorage.nxClientId || DEFAULT_CLIENT_ID;
 export const isConfigured = () => !!clientId();
 export const isConnected = () => !!token && Date.now() < expiry - 60_000;
 
+// Full-page sign-in (used in the Android app, where sign-in pop-ups don't work): Google sends us back with the token in the URL.
+const REDIRECT = location.origin + location.pathname.replace(/index\.html$/, '');
+const inApp = () => matchMedia('(display-mode: standalone)').matches || matchMedia('(display-mode: fullscreen)').matches || document.referrer.startsWith('android-app://') || /; wv\)/.test(navigator.userAgent);
+(function fromRedirect() {
+  if (!location.hash.includes('access_token=')) return;
+  const p = new URLSearchParams(location.hash.slice(1));
+  if (p.get('state') === sessionStorage.nxOAuthState || p.get('state') === localStorage.nxOAuthState) {
+    token = p.get('access_token'); expiry = Date.now() + (+p.get('expires_in') || 3600) * 1000;
+    sessionStorage.nxTok = JSON.stringify({ token, expiry }); if (inApp()) localStorage.nxTok = sessionStorage.nxTok; localStorage.nxGoogleOn = '1';
+  }
+  localStorage.removeItem('nxOAuthState');
+  history.replaceState(null, '', location.pathname + location.search);
+})();
+function redirectSignIn() {
+  const state = Math.random().toString(36).slice(2); sessionStorage.nxOAuthState = state; localStorage.nxOAuthState = state;
+  location.href = 'https://accounts.google.com/o/oauth2/v2/auth?' + new URLSearchParams({
+    client_id: clientId(), redirect_uri: REDIRECT, response_type: 'token', scope: SCOPES, include_granted_scopes: 'true', state,
+    prompt: localStorage.nxGoogleOn ? 'select_account' : 'consent',
+  });
+  return new Promise(() => {}); // the page is leaving
+}
 (function restore() {
   try {
-    const s = JSON.parse(sessionStorage.nxTok || 'null');
+    const s = JSON.parse(sessionStorage.nxTok || localStorage.nxTok || 'null');
     if (s && Date.now() < s.expiry - 60_000) { token = s.token; expiry = s.expiry; }
   } catch {}
 })();
@@ -44,7 +67,8 @@ export const preload = () => loadGIS().catch(() => {});
 // Must be called from a tap/click (browsers block the pop-up otherwise).
 export async function connect({ silent = false } = {}) {
   if (!isConfigured()) throw new Error('Add your Google OAuth Client ID in Settings first.');
-  await loadGIS();
+  if (inApp() || localStorage.nxRedirectSignIn === 'on') return redirectSignIn();
+  try { await loadGIS(); } catch { return redirectSignIn(); }
   if (!tokenClient) {
     tokenClient = google.accounts.oauth2.initTokenClient({
       client_id: clientId(), scope: SCOPES, callback: () => {},
@@ -54,7 +78,7 @@ export async function connect({ silent = false } = {}) {
     tokenClient.callback = (r) => {
       if (r.error) { reject(new Error(r.error_description || r.error)); return; }
       token = r.access_token; expiry = Date.now() + (r.expires_in || 3600) * 1000;
-      sessionStorage.nxTok = JSON.stringify({ token, expiry });
+      sessionStorage.nxTok = JSON.stringify({ token, expiry }); if (inApp()) localStorage.nxTok = sessionStorage.nxTok;
       localStorage.nxGoogleOn = '1';
       emit(); resolve(true);
     };
@@ -65,7 +89,7 @@ export async function connect({ silent = false } = {}) {
 
 export function disconnect() {
   if (token && window.google?.accounts?.oauth2) google.accounts.oauth2.revoke(token, () => {});
-  token = null; expiry = 0; sessionStorage.removeItem('nxTok'); localStorage.removeItem('nxGoogleOn'); emit();
+  token = null; expiry = 0; sessionStorage.removeItem('nxTok'); localStorage.removeItem('nxTok'); localStorage.removeItem('nxGoogleOn'); emit();
 }
 
 export class NeedsGoogle extends Error {}
@@ -73,7 +97,7 @@ export class NeedsGoogle extends Error {}
 async function api(url, opts = {}, raw = false) {
   if (!isConnected()) throw new NeedsGoogle('Google is not connected.');
   const r = await fetch(url, { ...opts, headers: { Authorization: 'Bearer ' + token, ...(opts.headers || {}) } });
-  if (r.status === 401) { token = null; sessionStorage.removeItem('nxTok'); emit(); throw new NeedsGoogle('Google sign-in expired.'); }
+  if (r.status === 401) { token = null; sessionStorage.removeItem('nxTok'); localStorage.removeItem('nxTok'); emit(); throw new NeedsGoogle('Google sign-in expired.'); }
   if (!r.ok) {
     let msg = r.status + ' ' + r.statusText;
     try { msg = (await r.json()).error?.message || msg; } catch {}

@@ -1444,7 +1444,7 @@ function renderSettings() {
     <label class="tg">Daily briefing when I open Nexus<input type="checkbox" id="sBrief" ${LS.nxBriefing !== 'off' ? 'checked' : ''}></label>
     <div class="sec">Google</div>
     <p class="help">Gmail, Calendar, Drive &amp; Docs and Tasks. Nexus only reads, drafts and adds. Emails are never sent unless you tap Send. (Google Keep has no public API, so reminders go to Google Tasks.)</p>
-    <div class="row"><input class="field" id="sCid" placeholder="OAuth Client ID (…apps.googleusercontent.com)" value="${esc(LS.nxClientId || '')}"></div>
+    <div class="row"><input class="field" id="sCid" placeholder="OAuth Client ID (…apps.googleusercontent.com)" value="${esc(G.clientId())}"></div>
     <div class="row"><button class="btn primary" id="sConn">${G.isConnected() ? 'Reconnect' : 'Connect Google'}</button>${G.isConnected() ? '<button class="btn danger" id="sDisc">Disconnect</button>' : ''}<span class="small">${G.isConnected() ? 'Connected' : 'Not connected'}</span></div>
     <div class="sec">Obsidian vault</div>
     <p class="help">Everything Nexus knows is saved as Markdown notes: Memory/, Notes/, Reminders/, Journal/ and "About ${esc(name())}.md", inside a folder called "${esc(LS.nxVaultName || 'Nexus')}". Edits and deletions you make in Obsidian flow back to Nexus.</p>
