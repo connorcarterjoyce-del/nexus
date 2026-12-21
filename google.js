@@ -9,6 +9,8 @@ const SCOPES = [
   'https://www.googleapis.com/auth/calendar.readonly',
   'https://www.googleapis.com/auth/drive',
   'https://www.googleapis.com/auth/tasks',
+  'https://www.googleapis.com/auth/contacts.readonly',
+  'https://www.googleapis.com/auth/contacts.other.readonly',
 ].join(' ');
 
 let tokenClient = null, token = null, expiry = 0, pending = null;
@@ -216,6 +218,57 @@ export async function driveReadText(file) {
   else return '';
   return (await r.text()).slice(0, 8000);
 }
+
+/* ---------------- Contacts ---------------- */
+const P = 'https://people.googleapis.com/v1';
+let warmed = false;
+export async function contactsSearch(query) {
+  if (!warmed) { warmed = true; await Promise.all([api(`${P}/people:searchContacts?${qs({ query: '', readMask: 'names' })}`).catch(() => {}), api(`${P}/otherContacts:search?${qs({ query: '', readMask: 'names' })}`).catch(() => {})]); }
+  const mask = 'names,emailAddresses,phoneNumbers,birthdays,organizations,addresses';
+  const [a, b] = await Promise.all([
+    api(`${P}/people:searchContacts?${qs({ query, readMask: mask, pageSize: 10 })}`).catch(() => ({})),
+    api(`${P}/otherContacts:search?${qs({ query, readMask: 'names,emailAddresses,phoneNumbers', pageSize: 10 })}`).catch(() => ({})),
+  ]);
+  const fmt = (p) => ({ name: p.names?.[0]?.displayName || '', emails: (p.emailAddresses || []).map((e) => e.value), phones: (p.phoneNumbers || []).map((e) => e.value),
+    birthday: p.birthdays?.[0]?.date ? [p.birthdays[0].date.day, p.birthdays[0].date.month, p.birthdays[0].date.year].filter(Boolean).join('/') : undefined,
+    work: p.organizations?.[0] ? [p.organizations[0].title, p.organizations[0].name].filter(Boolean).join(', ') : undefined, address: p.addresses?.[0]?.formattedValue });
+  return [...(a.results || []).map((r) => fmt(r.person)), ...(b.results || []).map((r) => fmt(r.person))].filter((p) => p.name || p.emails.length).slice(0, 10);
+}
+
+/* ---------------- Docs, Sheets and Drive housekeeping ---------------- */
+export async function docCreate(title, text) {
+  const boundary = 'nx' + Math.random().toString(36).slice(2);
+  const body = `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify({ name: title, mimeType: 'application/vnd.google-apps.document' })}\r\n--${boundary}\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n${text}\r\n--${boundary}--`;
+  return api(`${DU}?uploadType=multipart&fields=id,name,webViewLink`, { method: 'POST', headers: { 'Content-Type': `multipart/related; boundary=${boundary}` }, body });
+}
+export async function docAppend(id, text) {
+  const d = await api(`https://docs.googleapis.com/v1/documents/${id}?fields=body.content(endIndex)`);
+  const end = Math.max(1, (d.body?.content?.at(-1)?.endIndex || 2) - 1);
+  await api(`https://docs.googleapis.com/v1/documents/${id}:batchUpdate`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ requests: [{ insertText: { location: { index: end }, text: '\n' + text } }] }) });
+}
+const S = 'https://sheets.googleapis.com/v4/spreadsheets';
+export async function sheetCreate(title, rows) {
+  const s = await api(S, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ properties: { title } }) });
+  if (rows?.length) await sheetAppend(s.spreadsheetId, rows);
+  return { id: s.spreadsheetId, url: s.spreadsheetUrl };
+}
+export async function sheetRead(id, range) {
+  const r = await api(`${S}/${id}/values/${encodeURIComponent(range || 'A1:Z200')}`);
+  return r.values || [];
+}
+export const sheetAppend = (id, rows, range = 'A1') => api(`${S}/${id}/values/${encodeURIComponent(range)}:append?valueInputOption=USER_ENTERED&insertDataOption=INSERT_ROWS`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ values: rows }) });
+export async function driveUpdate(id, { name, folderId, trash }) {
+  const meta = await api(`${D}/${id}?fields=parents,name,webViewLink`);
+  const params = folderId ? `?addParents=${folderId}&removeParents=${(meta.parents || []).join(',')}` : '';
+  const body = {}; if (name) body.name = name; if (trash !== undefined) body.trashed = trash;
+  return api(`${D}/${id}${params}${params ? '&' : '?'}fields=id,name,webViewLink`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+}
+export async function driveFolder(name) {
+  const r = await api(`${D}?${qs({ q: `name='${esc(name)}' and mimeType='application/vnd.google-apps.folder' and trashed=false`, fields: 'files(id,name)', pageSize: 1 })}`);
+  if (r.files?.[0]) return r.files[0].id;
+  return (await api(D, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, mimeType: 'application/vnd.google-apps.folder' }) })).id;
+}
+export const driveShare = (id, email, role = 'reader') => api(`${D}/${id}/permissions?sendNotificationEmail=true`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ type: 'user', role, emailAddress: email }) });
 
 /* ---------------- Vault (Markdown files in Drive, synced to Obsidian) ---------------- */
 const folderCache = {};
