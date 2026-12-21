@@ -110,17 +110,22 @@ export class LiveSession {
   }
   stopAudio() { for (const s of this.sources) try { s.stop(); } catch {} this.sources = []; this.next = 0; }
 
-  async camera(on) {
-    if (!on) { clearInterval(this.camTimer); this.cam?.getTracks().forEach((t) => t.stop()); this.cam = null; return false; }
-    this.cam = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: 960 } });
+  async camera(on, kind = 'camera') {
+    if (!on) { clearInterval(this.camTimer); this.cam?.getTracks().forEach((t) => t.stop()); this.cam = null; this.camKind = null; return false; }
+    if (this.cam) await this.camera(false);
+    this.cam = kind === 'screen'
+      ? await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: 2 }, audio: false })
+      : await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: 960 } });
+    this.camKind = kind;
+    this.cam.getVideoTracks()[0].onended = () => { if (this.camKind === kind) { this.camera(false); this.onVisionEnd?.(kind); } };
     const v = document.createElement('video'); v.srcObject = this.cam; v.muted = true; v.playsInline = true; await v.play();
     const c = document.createElement('canvas');
     this.camTimer = setInterval(() => {
       if (!this.ready || !v.videoWidth) return;
-      const k = 640 / Math.max(v.videoWidth, v.videoHeight); c.width = v.videoWidth * k; c.height = v.videoHeight * k;
+      const k = Math.min(1, (kind === 'screen' ? 1280 : 640) / Math.max(v.videoWidth, v.videoHeight)); // screens need more pixels to read text c.width = v.videoWidth * k; c.height = v.videoHeight * k;
       c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
-      this.send({ realtimeInput: { video: { data: c.toDataURL('image/jpeg', 0.7).split(',')[1], mimeType: 'image/jpeg' } } });
-    }, 1000);
+      this.send({ realtimeInput: { video: { data: c.toDataURL('image/jpeg', kind === 'screen' ? 0.8 : 0.7).split(',')[1], mimeType: 'image/jpeg' } } });
+    }, kind === 'screen' ? 1500 : 1000);
     this.videoEl = v; return true;
   }
 

@@ -1,6 +1,7 @@
 // NEXUS — personal assistant. Free Hugging Face models on-device, Google apps, Obsidian memory via Drive.
 let chrono = null; // date parsing, loaded in the background so a slow network can't stop the app starting
 import('https://cdn.jsdelivr.net/npm/chrono-node@2.10.3/+esm').then((m) => (chrono = m)).catch((e) => console.warn('chrono', e));
+import { backupCall, backupOn, backupTest } from './backup.js';
 import * as G from './google.js';
 import { LiveSession, LIVE_MODELS } from './live.js';
 import * as X from './integrations.js';
@@ -713,7 +714,8 @@ function showReply(r) {
 // When a Gemini API key is set, Gemini holds the conversation and decides which of Connor's apps to use.
 const GEM = { convo: [] };
 const gemKey = () => LS.nxGeminiKey || '';
-const gemOn = () => !!gemKey();
+const gemOn = () => !!gemKey() || backupOn();
+const gemVoiceOn = () => !!gemKey(); // voices and live conversation need Gemini itself
 const iso = (d) => d.toISOString();
 const dayStr = (d) => d.toLocaleString('en-GB', { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
 
@@ -993,7 +995,7 @@ async function gemFail(m, r) {
 }
 async function gemCall(body, tier = 'fast') {
   let lastErr;
-  for (const m of await modelOrder(tier)) {
+  for (const m of gemKey() ? await modelOrder(tier) : []) {
     const ctl = new AbortController(); const timer = setTimeout(() => ctl.abort(), timeoutFor(m));
     try {
       const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`, { signal: ctl.signal, method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': gemKey() }, body: JSON.stringify(body) });
@@ -1002,12 +1004,13 @@ async function gemCall(body, tier = 'fast') {
     } catch (e) { if (/key was rejected/.test(e.message)) throw e; lastErr = e.name === 'AbortError' ? new Error(`${m} took too long`) : e; gemCool[m] = Date.now() + 5 * 6e4; }
     finally { clearTimeout(timer); }
   }
+  if (backupOn()) { try { return await backupCall(body); } catch (e) { lastErr = e; } }
   throw new Error('Gemini is very busy right now (' + (lastErr?.message || 'no model answered') + ')');
 }
 // Streaming version: text appears (and is spoken) as Gemini writes it.
 async function gemStream(body, tier, onText) {
   let lastErr;
-  for (const m of await modelOrder(tier)) {
+  for (const m of gemKey() ? await modelOrder(tier) : []) {
     const ctl = new AbortController(); let timer = setTimeout(() => ctl.abort(), timeoutFor(m));
     let started = false;
     try {
@@ -1040,6 +1043,10 @@ async function gemStream(body, tier, onText) {
       if (started) throw new Error('Connection to Gemini dropped. Please try again.');
       lastErr = e.name === 'AbortError' ? new Error(`${m} took too long`) : e; gemCool[m] = Date.now() + 5 * 6e4;
     } finally { clearTimeout(timer); }
+  }
+  if (backupOn()) {
+    try { const j = await backupCall(body); const content = j.candidates[0].content; const t = content.parts.map((p) => p.text || '').join(''); if (t) onText?.(t); return { content, block: null }; }
+    catch (e) { lastErr = e; }
   }
   throw new Error('Gemini is very busy right now (' + (lastErr?.message || 'no model answered') + ')');
 }
@@ -1238,9 +1245,9 @@ const kokoroOk = () => LS.nxKokoroSlow !== '1';
 const ttsBlocked = () => Date.now() < +(LS.nxTtsBlockedUntil || 0);
 const speaker = () => {
   const s = LS.nxSpeaker || '';
-  if (s.startsWith('gemini:') || (!s && gemOn())) { if (!gemOn() || ttsBlocked()) return bestVoice()?.name || ''; if (s) return s; }
+  if (s.startsWith('gemini:') || (!s && gemVoiceOn())) { if (!gemVoiceOn() || ttsBlocked()) return bestVoice()?.name || ''; if (s) return s; }
   if (s.startsWith('kokoro:') && kokoroOk()) return s; if (s && !s.startsWith('kokoro:')) return s;
-  return gemOn() ? 'gemini:' + (dry() || /formal/i.test(style()) ? 'Charon' : 'Sulafat') : bestVoice()?.name || 'kokoro:bf_emma';
+  return gemVoiceOn() ? 'gemini:' + (dry() || /formal/i.test(style()) ? 'Charon' : 'Sulafat') : bestVoice()?.name || 'kokoro:bf_emma';
 };
 const updateVoice = () => ($('voiceT').textContent = voiceOn ? 'Voice on' : 'Voice off');
 updateVoice();
@@ -1332,7 +1339,7 @@ function playAny(a, gen) {
 function speakStream() {
   if (!voiceOn) return { push() {}, end() {} };
   stopSpeaking(); const gen = tts.gen, sp = speaker();
-  const gem = sp.startsWith('gemini:') && tts.ctx && gemOn(); let gemFailed = false;
+  const gem = sp.startsWith('gemini:') && tts.ctx && gemVoiceOn(); let gemFailed = false;
   const natural = !gem && sp.startsWith('kokoro:') && kokoroOk() && tts.ctx && (tts.ready || (loadNatural(), false));
   const v = voices(), chosen = v.find((x) => x.name === sp) || bestVoice();
   let spoken = 0, ended = false, queue = [], running = false, lastFull = '';
@@ -1525,7 +1532,7 @@ let loadPct = 0;
 function setLoadPct(p) { loadPct = p; const i = document.querySelector('#mBar i'); if (i) i.style.width = p + '%'; const t = document.querySelector('#mPct'); if (t) t.textContent = Math.round(p) + '%'; updateModelLabel(); }
 function updateModelLabel() {
   const spec = MODELS.find((m) => m.id === ai.model);
-  const t = gemOn() ? 'Brain: Gemini' : ai.loading ? `Loading ${Math.round(loadPct)}%` : ai.model ? (spec ? spec.label : 'Custom') + ' model' : 'No model';
+  const t = gemOn() ? (gemKey() ? 'Brain: Gemini' : 'Brain: backup') : ai.loading ? `Loading ${Math.round(loadPct)}%` : ai.model ? (spec ? spec.label : 'Custom') + ' model' : 'No model';
   $('modelT').textContent = t; $('mModelT').textContent = t;
 }
 function renderModels() {
@@ -1556,6 +1563,9 @@ function renderSettings() {
     <div class="sec">Brain</div>
     <p class="help">For proper JARVIS-style conversation, add a free Gemini API key (get one at <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener" style="color:var(--accent)">aistudio.google.com/apikey</a>). Your messages then go to Google's Gemini. Without a key, Nexus uses the small on-device model.</p>
     <div class="row"><input class="field" id="sGem" type="password" autocomplete="off" placeholder="Gemini API key (AIza…)" value="${esc(LS.nxGeminiKey || '')}" style="flex:1"><button class="btn" id="sGemTest">Test</button></div>
+    <p class="help">Backup brains, used automatically when Gemini is busy. Both free: a Groq key from console.groq.com/keys and an OpenRouter key from openrouter.ai/keys.</p>
+    <div class="row"><input class="field" id="sGroq" type="password" autocomplete="off" placeholder="Groq API key (gsk_…)" value="${esc(LS.nxGroqKey || '')}" style="flex:1"><button class="btn" id="sGroqTest">Test</button></div>
+    <div class="row"><input class="field" id="sOr" type="password" autocomplete="off" placeholder="OpenRouter API key (sk-or-…)" value="${esc(LS.nxOpenRouterKey || '')}" style="flex:1"><button class="btn" id="sOrTest">Test</button></div>
     <div class="small">${gemOn() ? 'Gemini is on' + (LS.nxGeminiModel ? ' (' + esc(LS.nxGeminiModel) + ')' : '') : 'Gemini is off'}</div>
     <label class="tg">Prefer the smarter Gemini model (slower, sometimes busy)<input type="checkbox" id="sGemSmart" ${LS.nxGemSmart === 'on' ? 'checked' : ''}></label>
     <label class="tg">Proactive nudges: meetings soon, clashes, and new email that Gemini judges important<input type="checkbox" id="sNudge" ${LS.nxNudges !== 'off' ? 'checked' : ''}></label>
@@ -1574,7 +1584,7 @@ function renderSettings() {
     <div class="sec">Voice</div>
     <label class="tg">Speak replies<input type="checkbox" id="sVoice" ${voiceOn ? 'checked' : ''}></label>
     <div class="row"><select class="field" id="sSpk">
-      ${gemOn() ? `<optgroup label="Gemini voices (most human; work in the app and online)">${GEMINI_VOICES.map(([v, d]) => `<option value="gemini:${v}" ${speaker() === 'gemini:' + v ? 'selected' : ''}>${v} (${d})</option>`).join('')}</optgroup>` : ''}
+      ${gemVoiceOn() ? `<optgroup label="Gemini voices (most human; work in the app and online)">${GEMINI_VOICES.map(([v, d]) => `<option value="gemini:${v}" ${speaker() === 'gemini:' + v ? 'selected' : ''}>${v} (${d})</option>`).join('')}</optgroup>` : ''}
       <optgroup label="Built-in voices on this device (instant)">${vs.map((v) => `<option value="${esc(v.name)}" ${v.name === speaker() ? 'selected' : ''}>${esc(v.name)}</option>`).join('')}</optgroup>
       <optgroup label="Downloaded voices (≈90 MB once; can be slow on older laptops)">${NATURAL.map(([id, n]) => `<option value="kokoro:${id}" ${speaker() === 'kokoro:' + id ? 'selected' : ''}>${n} (${id[1] === 'f' ? 'female' : 'male'})</option>`).join('')}</optgroup>
     </select><button class="btn" id="sTest">Test</button></div>
@@ -1608,8 +1618,12 @@ function renderSettings() {
   save('#sCity', 'nxCity', () => weather(true));
   save('#sCid', 'nxClientId');
   b.querySelector('#sGem').onchange = (e) => { LS.nxGeminiKey = e.target.value.trim(); LS.removeItem('nxGemTiers'); GEM.convo = []; renderSettings(); };
+  for (const [id, k, which] of [['#sGroq', 'nxGroqKey', 'groq'], ['#sOr', 'nxOpenRouterKey', 'openrouter']]) {
+    b.querySelector(id).onchange = (e) => { const v = e.target.value.trim(); if (v) LS[k] = v; else LS.removeItem(k); };
+    b.querySelector(id + 'Test').onclick = async () => { const v = b.querySelector(id).value.trim(); if (!v) return toast('Paste the key first'); LS[k] = v; try { toast('Works: ' + await backupTest(which)); } catch (e) { toast(e.message, 6000); } };
+  }
   b.querySelector('#sGemTest').onclick = async () => { LS.nxGeminiKey = b.querySelector('#sGem').value.trim(); try { await gemCall({ contents: [{ role: 'user', parts: [{ text: 'Say OK' }] }] }); toast('Gemini works (' + LS.nxGeminiModel + ')'); } catch (e) { toast('Gemini: ' + e.message, 6000); } renderSettings(); };
-  save('#sHome', 'nxHome'); save('#sSpId', 'nxSpotifyId'); save('#sHaUrl', 'nxHaUrl'); save('#sHaTok', 'nxHaToken');
+  save('#sHome', 'nxHome', () => saveHomeLine().catch(() => {})); save('#sSpId', 'nxSpotifyId'); save('#sHaUrl', 'nxHaUrl'); save('#sHaTok', 'nxHaToken');
   b.querySelector('#sSpGo').onclick = () => { LS.nxSpotifyId = b.querySelector('#sSpId').value.trim(); if (!LS.nxSpotifyId) return toast('Paste your Spotify Client ID first'); X.spotifyConnect(); };
   b.querySelector('#sGemSmart').onchange = (e) => { LS.nxGemSmart = e.target.checked ? 'on' : 'off'; LS.removeItem('nxGemTiers'); };
   b.querySelector('#sBrief').onchange = (e) => (LS.nxBriefing = e.target.checked ? 'on' : 'off'); save('#sVault', 'nxVaultName', () => G.resetFolderCache());
@@ -1658,13 +1672,22 @@ $('syncBtn').onclick = async () => {
 };
 
 
+async function saveHomeLine() {
+  if (!G.isConnected()) return;
+  const f = await G.vaultRootFile('Routines.md'); if (!f) return;
+  const line = `home: ${(LS.nxHome || '').trim()}`;
+  const text = /^home:.*$/m.test(f.text) ? f.text.replace(/^home:.*$/m, line) : f.text.replace(/\s*$/, '\n') + line + '\n';
+  if (text !== f.text) await G.vaultWrite({ id: f.id, sub: null, name: 'Routines.md', text });
+}
+
 /* ============================== Live conversation (Gemini Live) ============================== */
 let live = null;
+const canScreen = () => !!navigator.mediaDevices?.getDisplayMedia && !/Android|iPhone|iPad/i.test(navigator.userAgent);
 async function startLive() {
-  if (!gemOn()) { toast('Live conversation needs the Gemini brain. Add your key in Settings → Brain.', 5000); renderSettings(); return; }
+  if (!gemVoiceOn()) { toast('Live conversation needs a Gemini key (the backups can't do live voice). Add it in Settings → Brain.', 5000); renderSettings(); return; }
   if (live) return stopLive();
   stopSpeaking(); stopWake(); if (rec) rec.stop();
-  document.body.classList.add('live', 'chatting'); $('liveBtn').classList.add('on'); $('camLive').classList.remove('hide');
+  document.body.classList.add('live', 'chatting'); $('liveBtn').classList.add('on'); $('camLive').classList.remove('hide'); if (canScreen()) $('screenLive').classList.remove('hide');
   setStatus('listen', 'Live · connecting');
   let userEl = null, botEl = null, userTxt = '', botTxt = '', cards = [];
   const flush = async () => {
@@ -1676,7 +1699,7 @@ async function startLive() {
   const sp = speaker();
   live = new LiveSession({
     key: gemKey(), models: LIVE_MODELS, voice: sp.startsWith('gemini:') ? sp.slice(7) : (dry() ? 'Charon' : 'Sulafat'), tools: TOOLS,
-    system: async () => (await jarvisSystem()) + `\n\nYou are now in a live, real-time spoken conversation. Speak naturally and briefly, like JARVIS: usually one or two sentences, then stop and let ${name()} talk. Don't read out lists; summarise. If he interrupts, stop and listen. You may be shown his camera: describe only what's relevant.`,
+    system: async () => (await jarvisSystem()) + `\n\nYou are now in a live, real-time spoken conversation. Speak naturally and briefly, like JARVIS: usually one or two sentences, then stop and let ${name()} talk. Don't read out lists; summarise. If he interrupts, stop and listen. You may be shown his camera or his computer screen (a frame every second or so): when he asks about what's on screen, read it carefully and help with exactly that: explain, spot the error, suggest what to click or type. Describe only what's relevant.`,
     greeting: `[${name()} just started a live conversation. Greet him in a few words and ask what he needs.]`,
     onTool: (fn, args) => { setStatus('think', 'Live · ' + (TOOL_LABEL[fn] || 'working')); return runTool(fn, args, cards).catch((e) => ({ error: e instanceof G.NeedsGoogle ? 'Google is not connected. Tell him to tap Google to sign in.' : e.message })); },
     onUser: (t) => { if (botEl) flush(); userTxt += t; if (!userEl) userEl = addMsg('user', ''); userEl.querySelector('.tx').textContent = userTxt.trim(); log.scrollTop = log.scrollHeight; },
@@ -1686,12 +1709,13 @@ async function startLive() {
     onState: (st) => { if (st === 'off') return; setStatus(st === 'speaking' ? 'speak' : st === 'working' ? 'think' : 'listen', 'Live · ' + ({ listening: 'listening', speaking: 'speaking', working: 'working' }[st] || st)); },
     onClose: (why) => { toast('Live conversation ended: ' + why, 6000); stopLive(); },
   });
+  live.onVisionEnd = () => { $('camLive').classList.remove('on'); $('screenLive').classList.remove('on'); };
   try { await live.start(); }
   catch (e) { toast(/Permission|NotAllowed/i.test(e.name + e.message) ? 'Allow the microphone to talk to Nexus live.' : 'Live: ' + e.message, 6000); stopLive(); }
 }
 function stopLive() {
   const l = live; live = null; liveLevel = null; l?.stop();
-  document.body.classList.remove('live'); $('liveBtn').classList.remove('on'); $('camLive').classList.add('hide'); $('camLive').classList.remove('on');
+  document.body.classList.remove('live'); $('liveBtn').classList.remove('on'); $('camLive').classList.add('hide'); $('camLive').classList.remove('on'); $('screenLive').classList.add('hide'); $('screenLive').classList.remove('on');
   setStatus('ready'); setTimeout(startWake, 800);
 }
 $('liveBtn').onclick = startLive;
@@ -1699,9 +1723,30 @@ $('orb').parentElement.style.cursor = 'pointer';
 $('orb').parentElement.onclick = () => { unlockAudio(); startLive(); };
 $('camLive').onclick = async () => {
   if (!live) return;
-  try { const on = await live.camera(!live.cam); $('camLive').classList.toggle('on', on); toast(on ? 'Nexus can see through your camera' : 'Camera off'); }
+  try { const on = await live.camera(live.camKind !== 'camera'); $('camLive').classList.toggle('on', on); $('screenLive').classList.remove('on'); toast(on ? 'Nexus can see through your camera' : 'Camera off'); }
   catch (e) { toast('Camera: ' + e.message); }
 };
+$('screenLive').onclick = async () => {
+  if (!live) return;
+  try {
+    const on = await live.camera(live.camKind !== 'screen', 'screen');
+    $('screenLive').classList.toggle('on', on); $('camLive').classList.remove('on');
+    toast(on ? 'Nexus can see your screen. Ask away.' : 'Stopped sharing your screen');
+    if (on) live.sendText(`[${name()} is now sharing his screen with you. Briefly say what you can see in a few words and ask what he'd like help with.]`);
+  } catch (e) { if (!/NotAllowed|Permission/i.test(e.name + e.message)) toast('Screen: ' + e.message); }
+};
+
+/* ---------- opened by the phone companion: ?live=1 or ?q=… ---------- */
+(() => {
+  const p = new URLSearchParams(location.search), q = p.get('q'), lv = p.get('live');
+  if (!q && !lv) return;
+  history.replaceState(null, '', location.pathname);
+  setTimeout(() => {
+    if (q) { unlockAudio(); ask(q); return; }
+    const probe = new (window.AudioContext || window.webkitAudioContext)(); const ok = probe.state === 'running'; probe.close();
+    if (ok) startLive(); else { setStatus('listen', 'Tap the orb to talk'); toast('Tap the orb to start talking', 5000); }
+  }, 900);
+})();
 
 /* ============================== HUD ============================== */
 const hudSay = (e) => { const t = e.target.closest('[data-say]'); if (t) { unlockAudio(); live ? live.sendText(t.dataset.say) : ask(t.dataset.say); } };
