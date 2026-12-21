@@ -1125,10 +1125,19 @@ async function ask(text, prefill = false, images = []) {
         voice.end(r.text); await logTurn('bot', r.text); return;
       }
       catch (e) {
-        console.warn(e); el.remove(); stopSpeaking();
-        const r0 = images.length ? reply('') : await respond(text); // app shortcuts (calendar, email, reminders…) still work without Gemini
-        if (!r0.stream) { showReply(r0); return; }
-        showReply(reply(/key/i.test(e.message) ? e.message : (dry() ? "My apologies — Google's Gemini servers are rather overwhelmed at the moment. Do try me again in a minute." : 'Gemini is busy right now. Please try again in a minute.'))); return;
+        console.warn(e);
+        if (!/key was rejected/.test(e.message)) { // one quiet retry on another model after a short pause
+          await sleep(1500); GEM.convo = GEM.convo.filter((c, i, a) => !(i === a.length - 1 && c.role === 'user'));
+          try { const r = await jarvis(text, { images, onText: (t) => { tx.innerHTML = md(t); voice.push(t); } }); tx.classList.remove('cursor'); tx.innerHTML = md(r.text); addCards(el, r.cards); voice.end(r.text); await logTurn('bot', r.text); return; }
+          catch (e2) { e = e2; console.warn(e2); }
+        }
+        el.remove(); stopSpeaking();
+        const r0 = images.length ? reply('') : await respond(text); // simple shortcuts (calendar, email, reminders…) still work without Gemini
+        if (!r0.stream && r0.text && r0.text !== NEEDS_MODEL()) { showReply(r0); return; }
+        const quota = /quota|429|exceeded|rate/i.test(e.message);
+        showReply(reply(/key was rejected/.test(e.message) ? e.message
+          : quota ? (dry() ? "My apologies, sir: Google's free Gemini allowance is maxed out for the moment. Give it a minute or two and try me again." : "Google's free Gemini limit has been reached for the moment. Try again in a minute or two.")
+          : (dry() ? "Google's Gemini servers are rather overwhelmed just now, sir. Do try me again in a moment." : 'Gemini is busy right now. Please try again in a moment.'))); return;
       }
     }
     const r = await respond(text);
@@ -1226,9 +1235,10 @@ function bestVoice() {
     || v.find((x) => x.lang === 'en-GB' && /natural|online|google/i.test(x.name)) || v.find((x) => x.lang === 'en-GB') || v[0] || null;
 }
 const kokoroOk = () => LS.nxKokoroSlow !== '1';
+const ttsBlocked = () => Date.now() < +(LS.nxTtsBlockedUntil || 0);
 const speaker = () => {
   const s = LS.nxSpeaker || '';
-  if (s.startsWith('gemini:')) return gemOn() ? s : bestVoice()?.name || '';
+  if (s.startsWith('gemini:') || (!s && gemOn())) { if (!gemOn() || ttsBlocked()) return bestVoice()?.name || ''; if (s) return s; }
   if (s.startsWith('kokoro:') && kokoroOk()) return s; if (s && !s.startsWith('kokoro:')) return s;
   return gemOn() ? 'gemini:' + (dry() || /formal/i.test(style()) ? 'Charon' : 'Sulafat') : bestVoice()?.name || 'kokoro:bf_emma';
 };
@@ -1290,14 +1300,14 @@ async function ttsModels() {
 let ttsList = null;
 const TTS_STYLE = { 'Dry British humour': 'a calm, warm, quietly witty British butler', 'Warm and friendly': 'a warm, friendly British assistant', 'Straight to the point': 'a crisp, efficient British assistant', 'Calm and formal': 'a calm, polished British executive assistant' };
 async function geminiSpeech(text, voice) {
-  ttsList = ttsList || await ttsModels();
+  ttsList = ttsList || await ttsModels(); let quota429 = false;
   for (const m of ttsList.filter((x) => !(ttsCool[x] > Date.now()))) {
     const ctl = new AbortController(); const timer = setTimeout(() => ctl.abort(), 12000);
     try {
       const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`, { signal: ctl.signal, method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': gemKey() },
         body: JSON.stringify({ contents: [{ parts: [{ text: `Read this aloud naturally, like ${TTS_STYLE[style()] || 'a friendly British assistant'} talking to ${name()}, with a British English accent. Read the words exactly as written:\n\n${text}` }] }],
           generationConfig: { responseModalities: ['AUDIO'], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voice } } } } }) });
-      if (!r.ok) { ttsCool[m] = Date.now() + (r.status === 429 ? 15 : 5) * 6e4; continue; }
+      if (!r.ok) { if (r.status === 429) quota429 = true; ttsCool[m] = Date.now() + (r.status === 429 ? 60 : 5) * 6e4; continue; }
       const p = (await r.json()).candidates?.[0]?.content?.parts?.find((x) => x.inlineData)?.inlineData; if (!p) continue;
       const bytes = Uint8Array.from(atob(p.data), (ch) => ch.charCodeAt(0));
       if (/wav|mpeg|mp3|ogg/i.test(p.mimeType)) { const ab = await tts.ctx.decodeAudioData(bytes.buffer); return { buffer: ab }; }
@@ -1305,6 +1315,11 @@ async function geminiSpeech(text, voice) {
       for (let i = 0; i < i16.length; i++) pcm[i] = i16[i] / 32768;
       return { pcm, rate };
     } catch (e) { ttsCool[m] = Date.now() + 2 * 6e4; } finally { clearTimeout(timer); }
+  }
+  if (quota429 && ttsList.every((x) => ttsCool[x] > Date.now())) {
+    const t = new Date(); t.setHours(24, 0, 5, 0); LS.nxTtsBlockedUntil = +t; // free daily voice allowance used up
+    toast(`Gemini's free voice allowance is used up for today, so I'm using ${bestVoice()?.name?.replace(/ - .*/, '') || 'the built-in voice'} until tomorrow.`, 6000);
+    throw new Error('quota');
   }
   throw new Error('Gemini voice unavailable');
 }
@@ -1337,9 +1352,9 @@ function speakStream() {
       let first = true, next = null;
       while (gen === tts.gen && !gemFailed) {
         if (!queue.length && !next) { if (ended) break; await sleep(60); continue; }
-        if (!first && !ended && !next) { await sleep(60); continue; }
+        if (!ended) { await sleep(60); continue; } // one request for the whole reply (saves the free voice allowance)
         let cur = next; next = null;
-        if (!cur) { const text = (first ? [queue.shift()] : queue.splice(0)).map((x) => x.t).join(' '); cur = geminiSpeech(text, sp.slice(7)).catch(() => { gemFailed = true; return { fail: text }; }); }
+        if (!cur) { const text = queue.splice(0).map((x) => x.t).join(' '); cur = geminiSpeech(text, sp.slice(7)).catch(() => { gemFailed = true; return { fail: text }; }); }
         first = false; setStatus('speak', 'Speaking');
         if (ended && queue.length) { const rest = queue.splice(0).map((x) => x.t).join(' '); next = geminiSpeech(rest, sp.slice(7)).catch(() => ({ fail: rest })); } // prepare the rest while this plays
         const a = await cur; if (gen !== tts.gen) break;
@@ -1347,7 +1362,7 @@ function speakStream() {
         await playAny(a, gen);
       }
       if (!gemFailed) { running = false; if (gen === tts.gen) doneSpeaking(); return; }
-      toast('Gemini voice is busy, using the built-in voice for now.', 4000);
+      if (!ttsBlocked() && !speakStream.warned) { speakStream.warned = true; toast('Gemini voice is busy, so I used the built-in voice.', 3500); }
     }
     while (gen === tts.gen) {
       if (!queue.length) { if (ended) break; await sleep(60); continue; }
