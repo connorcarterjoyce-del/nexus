@@ -3,6 +3,7 @@ let chrono = null; // date parsing, loaded in the background so a slow network c
 import('https://cdn.jsdelivr.net/npm/chrono-node@2.10.3/+esm').then((m) => (chrono = m)).catch((e) => console.warn('chrono', e));
 import * as G from './google.js';
 import { LiveSession, LIVE_MODELS } from './live.js';
+import * as X from './integrations.js';
 
 /* ============================== basics ============================== */
 const $ = (id) => document.getElementById(id);
@@ -820,6 +821,16 @@ TOOLS.push(
   { name: 'manage_drive_file', description: 'Rename a Drive file, move it into a folder (created if new), move it to the Bin, or share it with someone by email.', parameters: { type: 'object', properties: { id: { type: 'string' }, rename: { type: 'string' }, move_to_folder: { type: 'string' }, trash: { type: 'boolean' }, share_with: { type: 'string' }, share_role: { type: 'string', enum: ['reader', 'commenter', 'writer'] }, confirmed: { type: 'boolean' } }, required: ['id'] } },
 );
 Object.assign(TOOL_LABEL, { find_contact: 'Checking contacts', create_doc: 'Writing a doc', append_to_doc: 'Updating doc', create_sheet: 'Creating sheet', read_sheet: 'Reading sheet', append_to_sheet: 'Updating sheet', manage_drive_file: 'Organising Drive' });
+TOOLS.push(
+  { name: 'travel_time', description: 'How long a journey takes and how far, by car, on foot or by bike (no live traffic). Use for "when should I leave", combined with event times from the calendar.', parameters: { type: 'object', properties: { to: { type: 'string', description: 'Destination address or place ("home" = home address)' }, from: { type: 'string', description: 'Optional start; default current location' }, mode: { type: 'string', enum: ['driving', 'walking', 'cycling'] } }, required: ['to'] } },
+  { name: 'spotify', description: "Control the user's Spotify: play a song, album, artist or playlist, pause, resume, skip, go back, set volume, or say what's playing.", parameters: { type: 'object', properties: { action: { type: 'string', enum: ['play', 'pause', 'resume', 'next', 'previous', 'volume', 'now_playing'] }, query: { type: 'string' }, type: { type: 'string', enum: ['track', 'album', 'artist', 'playlist'] }, volume: { type: 'integer' } }, required: ['action'] } },
+  { name: 'home_devices', description: 'List smart-home devices from Home Assistant with their current state (lights, heating, plugs, sensors). Optional filter text.', parameters: { type: 'object', properties: { filter: { type: 'string' } } } },
+  { name: 'home_control', description: 'Control a Home Assistant device: service like turn_on, turn_off, toggle, set_temperature (data {temperature}), turn_on with data {brightness_pct}. Use entity ids from home_devices.', parameters: { type: 'object', properties: { entity_id: { type: 'string' }, service: { type: 'string' }, data: { type: 'object' } }, required: ['entity_id', 'service'] } },
+);
+TOOLS.push(
+  { name: 'routines', description: 'Manage automatic routines that run on Google\'s servers and alert his phone even when Nexus is closed. action "list", "add" (schedule like "every weekday at 07:30" plus the task), or "remove" (text to match). Days: day, weekday, weekend, monday…sunday.', parameters: { type: 'object', properties: { action: { type: 'string', enum: ['list', 'add', 'remove'] }, schedule: { type: 'string', description: 'e.g. "every friday at 16:00"' }, task: { type: 'string', description: 'What to do, e.g. "remind me to submit my timesheet"' }, match: { type: 'string' } }, required: ['action'] } },
+);
+Object.assign(TOOL_LABEL, { routines: 'Updating routines', travel_time: 'Checking the route', spotify: 'Spotify', home_devices: 'Checking the house', home_control: 'Adjusting the house' });
 const EMAIL_ACT = { archive: [[], ['INBOX']], move_to_inbox: [['INBOX'], []], trash: [['TRASH'], ['INBOX']], untrash: [['INBOX'], ['TRASH']], mark_read: [[], ['UNREAD']], mark_unread: [['UNREAD'], []], star: [['STARRED'], []], unstar: [[], ['STARRED']], spam: [['SPAM'], ['INBOX']], not_spam: [['INBOX'], ['SPAM']] };
 const UNDO = { archive: 'move_to_inbox', move_to_inbox: 'archive', trash: 'untrash', untrash: 'trash', mark_read: 'mark_unread', mark_unread: 'mark_read', star: 'unstar', unstar: 'star', spam: 'not_spam', not_spam: 'spam', add_label: 'remove_label', remove_label: 'add_label' };
 Object.assign(TOOL_LABEL, { web_search: 'Searching the web', search_conversations: 'Searching past chats', search_vault: 'Searching your notes' });
@@ -854,6 +865,25 @@ runTool = async function (name, a, cards) {
     cards.push({ t: `${verb} ${ids.length} email${ids.length > 1 ? 's' : ''}${a.label ? ' · ' + a.label : ''}`, acts: [{ label: 'Undo', fn: async () => { await G.gmailModify(ids, remove, add); toast('Undone'); } }, { label: 'Open Gmail', href: 'https://mail.google.com/' }] });
     return { changed: ids.length, action: a.action };
   }
+  if (name === 'routines') {
+    needG();
+    const f = await G.vaultRootFile('Routines.md');
+    let text = f?.text || '# Nexus routines\n\nFormat: `- every <day|weekday|weekend|monday…> at HH:MM: what to do`\n\n';
+    const lines = text.split('\n'), isR = (l) => /^\s*[-*]\s*every\s/i.test(l);
+    if (a.action === 'list') return { routines: lines.filter(isR).map((l) => l.replace(/^\s*[-*]\s*/, '')), phone_alerts: 'Routines run every 10 minutes on Google Apps Script and notify his phone via the ntfy app.' };
+    if (a.action === 'add') {
+      const sch = (a.schedule || '').trim().replace(/^every\s+/i, 'every ').replace(/\s+at\s+(\d{1,2})(?::?(\d{2}))?\s*(am|pm)?$/i, (m0, h, mm, ap) => { let H = +h; if (ap && /pm/i.test(ap) && H < 12) H += 12; if (ap && /am/i.test(ap) && H === 12) H = 0; return ' at ' + String(H).padStart(2, '0') + ':' + (mm || '00'); });
+      if (!/^every\s+(day|weekday|weekend|monday|tuesday|wednesday|thursday|friday|saturday|sunday)s?\s+at\s+\d{2}:\d{2}$/i.test(sch)) return { error: 'Schedule must look like "every weekday at 07:30" or "every friday at 16:00".' };
+      text = text.replace(/\s*$/, '\n') + `- ${sch}: ${a.task}\n`;
+    }
+    if (a.action === 'remove') { const m = (a.match || '').toLowerCase(); const before = lines.length; text = lines.filter((l) => !(isR(l) && l.toLowerCase().includes(m))).join('\n'); if (text.split('\n').length === before) return { removed: 0 }; }
+    await G.vaultWrite({ id: f?.id, sub: null, name: 'Routines.md', text });
+    return { saved: true, note: 'Takes effect within 10 minutes.' };
+  }
+  if (name === 'travel_time') { const r = await X.travelTime(a); cards.push({ t: `${r.minutes} min ${r.mode === 'driving' ? 'drive' : r.mode === 'walking' ? 'walk' : 'cycle'} · ${r.miles} miles`, s: `${r.from} → ${r.to}`, acts: [{ label: 'Directions', href: r.maps }] }); return r; }
+  if (name === 'spotify') return X.spotify(a);
+  if (name === 'home_devices') return { devices: await X.homeDevices(a.filter) };
+  if (name === 'home_control') return X.homeControl(a);
   if (name === 'find_contact') { needG(); const r = await G.contactsSearch(a.query); return r.length ? { contacts: r } : { contacts: [], note: 'No match in contacts.' }; }
   if (name === 'create_doc') { needG(); const d = await G.docCreate(a.title, a.text); cards.push({ t: d.name, s: 'New Google Doc', acts: [{ label: 'Open', href: d.webViewLink }] }); return { created: true, id: d.id }; }
   if (name === 'append_to_doc') { needG(); await G.docAppend(a.id, a.text); cards.push({ t: 'Doc updated', acts: [{ label: 'Open', href: `https://docs.google.com/document/d/${a.id}/edit` }] }); return { appended: true }; }
@@ -906,6 +936,8 @@ How you talk:
 
 Using tools:
 - Use tools whenever the answer depends on his real calendar, email, tasks, files, weather or memory. Never guess or invent events, emails or facts. Work out exact dates yourself (e.g. "Friday" means the coming Friday) and say the date you checked.
+- You can set up routines that run automatically and alert his phone even when Nexus is closed (e.g. "every weekday at 07:30: morning briefing"). Use the routines tool for anything recurring or "every…". One-off timed alerts are reminders.
+- You can work out journey times (travel_time) and tell him when to leave for events with a location, control Spotify, and control his smart home through Home Assistant if it's set up.
 - You can look up his Google Contacts, create and edit Google Docs and Sheets (e.g. log expenses, write up plans), and organise Drive (rename, move, share, Bin).
 - You can fully manage his Gmail (archive, Bin, mark read/unread, star, labels, spam, bulk tidy-ups by search) and his calendar (create, move, rename, delete events) and tasks.
 - Take helpful actions he asks for (events, tasks, reminders, notes, drafts, archiving, labelling, marking read) without asking permission first, then confirm briefly with the number affected. Every change gets an Undo button.
@@ -1534,6 +1566,16 @@ function renderSettings() {
     <div class="row"><span class="small" style="min-width:90px">Speed</span><input type="range" id="sSpeed" min="0.8" max="1.3" step="0.05" value="${LS.nxSpeed || 1}" style="flex:1;accent-color:var(--accent)"></div>
     <label class="tg">"Hey Nexus" wake word while the app is open (uses the microphone)<input type="checkbox" id="sWake" ${LS.nxWake === 'on' ? 'checked' : ''}></label>
     <label class="tg">Hands-free: listen again after replying to a spoken question<input type="checkbox" id="sHands" ${LS.nxHands === 'on' ? 'checked' : ''}></label>
+    <div class="sec">Places</div>
+    <div class="row"><input class="field" id="sHome" placeholder="Home address or postcode (for journeys)" value="${esc(LS.nxHome || '')}"></div>
+    <div class="sec">Spotify</div>
+    <p class="help">Lets Nexus play and control music (playback control needs Spotify Premium). Create a free app at developer.spotify.com (the guide shows how), paste its Client ID here, then connect.</p>
+    <div class="row"><input class="field" id="sSpId" placeholder="Spotify Client ID" value="${esc(LS.nxSpotifyId || '')}" style="flex:1"><button class="btn" id="sSpGo">${X.spotifyConnected() ? 'Reconnect' : 'Connect'}</button></div>
+    <div class="small">${X.spotifyConnected() ? 'Connected' : 'Not connected'}</div>
+    <div class="sec">Smart home</div>
+    <p class="help">For Home Assistant: its web address (https://…) and a long-lived access token from your HA profile page. Your HA must allow this site (add it under http → cors_allowed_origins).</p>
+    <div class="row"><input class="field" id="sHaUrl" placeholder="https://your-home-assistant:8123" value="${esc(LS.nxHaUrl || '')}"></div>
+    <div class="row"><input class="field" id="sHaTok" type="password" autocomplete="off" placeholder="Long-lived access token" value="${esc(LS.nxHaToken || '')}"></div>
     <div class="sec">Weather</div>
     <div class="row"><input class="field" id="sCity" placeholder="Town or city (blank = use location)" value="${esc(LS.nxCity || '')}"></div>
     <div class="sec">Alerts</div>
@@ -1552,6 +1594,8 @@ function renderSettings() {
   save('#sCid', 'nxClientId');
   b.querySelector('#sGem').onchange = (e) => { LS.nxGeminiKey = e.target.value.trim(); LS.removeItem('nxGemTiers'); GEM.convo = []; renderSettings(); };
   b.querySelector('#sGemTest').onclick = async () => { LS.nxGeminiKey = b.querySelector('#sGem').value.trim(); try { await gemCall({ contents: [{ role: 'user', parts: [{ text: 'Say OK' }] }] }); toast('Gemini works (' + LS.nxGeminiModel + ')'); } catch (e) { toast('Gemini: ' + e.message, 6000); } renderSettings(); };
+  save('#sHome', 'nxHome'); save('#sSpId', 'nxSpotifyId'); save('#sHaUrl', 'nxHaUrl'); save('#sHaTok', 'nxHaToken');
+  b.querySelector('#sSpGo').onclick = () => { LS.nxSpotifyId = b.querySelector('#sSpId').value.trim(); if (!LS.nxSpotifyId) return toast('Paste your Spotify Client ID first'); X.spotifyConnect(); };
   b.querySelector('#sGemSmart').onchange = (e) => { LS.nxGemSmart = e.target.checked ? 'on' : 'off'; LS.removeItem('nxGemTiers'); };
   b.querySelector('#sBrief').onchange = (e) => (LS.nxBriefing = e.target.checked ? 'on' : 'off'); save('#sVault', 'nxVaultName', () => G.resetFolderCache());
   b.querySelector('#sAuto').onchange = (e) => (LS.nxAutoMem = e.target.checked ? 'on' : 'off');
@@ -1728,6 +1772,7 @@ setInterval(nudgeTick, 6e4); setTimeout(nudgeTick, 8000);
 /* ============================== start-up ============================== */
 if (G.isConfigured()) G.preload();
 await initLocal();
+X.spotifyFinish().then((ok) => ok && toast('Spotify connected')).catch((e) => toast(e.message, 5000));
 if (G.isConnected() || L.ready) syncNow();
 if (gemOn() && LS.nxBriefing !== 'off') setTimeout(() => briefing(false), 1500);
 setTimeout(startWake, 2500);

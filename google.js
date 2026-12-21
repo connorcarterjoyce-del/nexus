@@ -330,6 +330,11 @@ export async function vaultChildren(id) {
   } while (pageToken);
   return out;
 }
+export async function vaultRootFile(name) {
+  const root = await vaultFolder();
+  const r = await api(`${D}?${qs({ q: `'${root}' in parents and name='${esc(name)}' and trashed=false`, fields: 'files(id)', pageSize: 1 })}`);
+  const id = r.files?.[0]?.id; return id ? { id, text: await vaultRead(id) } : null;
+}
 export async function vaultRead(id) { return (await api(`${D}/${id}?alt=media`, {}, true)).text(); }
 
 function multipart(meta, text) {
