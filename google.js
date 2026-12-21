@@ -4,6 +4,7 @@
 const SCOPES = [
   'https://www.googleapis.com/auth/gmail.readonly',
   'https://www.googleapis.com/auth/gmail.compose',
+  'https://www.googleapis.com/auth/gmail.modify',
   'https://www.googleapis.com/auth/calendar.events',
   'https://www.googleapis.com/auth/calendar.readonly',
   'https://www.googleapis.com/auth/drive',
@@ -117,6 +118,22 @@ export async function gmailDraft({ to, subject, body, threadId, inReplyTo }) {
   return api(`${G}/drafts`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ message: { raw, threadId } }) });
 }
 export const gmailSendDraft = (draftId) => api(`${G}/drafts/send`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: draftId }) });
+export async function gmailIds(q, max = 200) {
+  const ids = []; let pageToken;
+  do { const r = await api(`${G}/messages?${qs({ q, maxResults: Math.min(100, max - ids.length), pageToken })}`); ids.push(...(r.messages || []).map((m) => m.id)); pageToken = r.nextPageToken; } while (pageToken && ids.length < max);
+  return ids;
+}
+let labelCache = null;
+export async function gmailLabels(refresh) { if (!labelCache || refresh) labelCache = (await api(`${G}/labels`)).labels || []; return labelCache; }
+export async function gmailLabelId(name, create) {
+  const want = name.trim().toLowerCase(); let l = (await gmailLabels()).find((x) => x.name.toLowerCase() === want || x.id.toLowerCase() === want);
+  if (!l && create) { l = await api(`${G}/labels`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: name.trim(), labelListVisibility: 'labelShow', messageListVisibility: 'show' }) }); labelCache = null; }
+  return l?.id;
+}
+// Add/remove labels on many messages at once (archive = remove INBOX, bin = add TRASH, read = remove UNREAD…)
+export async function gmailModify(ids, add = [], remove = []) {
+  for (let i = 0; i < ids.length; i += 1000) await api(`${G}/messages/batchModify`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ids: ids.slice(i, i + 1000), addLabelIds: add, removeLabelIds: remove }) });
+}
 export const gmailDeleteDraft = (draftId) => api(`${G}/drafts/${draftId}`, { method: 'DELETE' });
 
 /* ---------------- Calendar ---------------- */
@@ -140,7 +157,7 @@ export async function calList(from, to, q) {
   const res = await Promise.all(list.map(async (c) => {
     try {
       const r = await api(`${CAL}/calendars/${encodeURIComponent(c.id)}/events?${qs({ timeMin: from.toISOString(), timeMax: to.toISOString(), singleEvents: true, orderBy: 'startTime', maxResults: 25, q })}`);
-      return (r.items || []).filter((e) => e.status !== 'cancelled').map((e) => ({ id: e.id, title: e.summary || '(busy)', start: new Date(e.start.dateTime || e.start.date + 'T00:00'), end: new Date(e.end.dateTime || e.end.date + 'T00:00'),
+      return (r.items || []).filter((e) => e.status !== 'cancelled').map((e) => ({ id: e.id, calId: c.id, title: e.summary || '(busy)', start: new Date(e.start.dateTime || e.start.date + 'T00:00'), end: new Date(e.end.dateTime || e.end.date + 'T00:00'),
         allDay: !e.start.dateTime, where: e.location || '', link: e.htmlLink, cal: list.length > 1 && !c.primary ? c.name : '' }));
     } catch (e) { if (e instanceof NeedsGoogle) throw e; return []; }
   }));
@@ -153,7 +170,16 @@ export async function calCreate({ title, start, end, allDay }) {
     : { summary: title, start: { dateTime: start.toISOString(), timeZone: tz }, end: { dateTime: end.toISOString(), timeZone: tz } };
   return api(C, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 }
-export const calDelete = (id) => api(`${C}/${id}`, { method: 'DELETE' });
+export const calDelete = (id, calId = 'primary') => api(`${CAL}/calendars/${encodeURIComponent(calId)}/events/${id}`, { method: 'DELETE' });
+export async function calUpdate(id, { title, start, end, allDay, location }, calId = 'primary') {
+  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone, ymd = (d) => d.toLocaleDateString('en-CA'), body = {};
+  if (title) body.summary = title; if (location !== undefined) body.location = location;
+  if (start) {
+    if (allDay) { body.start = { date: ymd(start) }; body.end = { date: ymd(end || new Date(+start + 864e5)) }; }
+    else { body.start = { dateTime: start.toISOString(), timeZone: tz }; body.end = { dateTime: (end || new Date(+start + 36e5)).toISOString(), timeZone: tz }; }
+  }
+  return api(`${CAL}/calendars/${encodeURIComponent(calId)}/events/${id}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+}
 
 /* ---------------- Tasks (Google Keep has no public API; reminders go to Google Tasks) ---------------- */
 const T = 'https://tasks.googleapis.com/tasks/v1';
