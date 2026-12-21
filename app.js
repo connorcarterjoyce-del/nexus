@@ -1102,30 +1102,42 @@ function setStatus(s, label) {
   orbTarget = { ready: 0.35, think: 0.8, listen: 0.65, speak: 0.7, err: 0.2 }[s] ?? 0.35; orbSpeed = s === 'think' ? 2.2 : s === 'speak' ? 1.6 : 1;
 }
 (function orb() {
-  const c = $('orb'), g = c.getContext('2d'); let t = 0, last = performance.now();
-  const size = () => { const r = c.getBoundingClientRect(), d = Math.min(devicePixelRatio || 1, 2); c.width = r.width * d; c.height = r.height * d; };
+  // Lightweight: capped resolution and frame rate, tick ring drawn once, slows right down when idle or hidden.
+  const c = $('orb'), g = c.getContext('2d'); let t = 0, last = 0, ring = null, W = 0;
+  const mobile = matchMedia('(max-width: 820px)').matches || /Android|iPhone/i.test(navigator.userAgent);
+  const size = () => {
+    const r = c.getBoundingClientRect(), d = Math.min(devicePixelRatio || 1, mobile ? 1.25 : 1.75);
+    W = c.width = c.height = Math.max(1, Math.round(r.width * d));
+    ring = document.createElement('canvas'); ring.width = ring.height = W; const rg = ring.getContext('2d');
+    rg.strokeStyle = 'rgba(95,227,245,.28)'; rg.lineWidth = W / 500;
+    for (let i = 0; i < 72; i++) { const a = (i / 72) * Math.PI * 2, r1 = W * 0.46, r2 = r1 - (i % 6 ? W * 0.008 : W * 0.02); rg.beginPath(); rg.moveTo(W / 2 + Math.cos(a) * r1, W / 2 + Math.sin(a) * r1); rg.lineTo(W / 2 + Math.cos(a) * r2, W / 2 + Math.sin(a) * r2); rg.stroke(); }
+  };
   new ResizeObserver(size).observe(c); size();
   const ribbons = [{ k: 3, h: 190, p: 0 }, { k: 4, h: 205, p: 2 }, { k: 5, h: 220, p: 4 }];
+  const strands = mobile ? 4 : 6, pts = mobile ? 72 : 110;
   function frame(now) {
-    const dt = Math.min(50, now - last); last = now; t += dt * 0.00035 * orbSpeed; orbEnergy += (orbTarget - orbEnergy) * 0.05;
-    const W = c.width, R = W * 0.3, cx = W / 2; g.clearRect(0, 0, W, W); g.globalCompositeOperation = 'lighter';
-    g.strokeStyle = 'rgba(95,227,245,.25)'; g.lineWidth = W / 500;
-    for (let i = 0; i < 90; i++) { const a = (i / 90) * Math.PI * 2 + t * 0.2, r1 = W * 0.46, r2 = r1 - (i % 5 ? W * 0.008 : W * 0.02); g.beginPath(); g.moveTo(cx + Math.cos(a) * r1, cx + Math.sin(a) * r1); g.lineTo(cx + Math.cos(a) * r2, cx + Math.sin(a) * r2); g.stroke(); }
-    for (const rb of ribbons) for (let s = 0; s < 9; s++) {
-      g.beginPath(); const off = s * 0.045;
-      for (let i = 0; i <= 140; i++) {
-        const a = (i / 140) * Math.PI * 2;
-        const r = R * (1 + orbEnergy * 0.32 * Math.sin(rb.k * a + t * (2 + rb.k * 0.3) + rb.p + off * 3) + 0.06 * Math.sin(2 * a - t * 3 + s));
-        const x = cx + Math.cos(a + t * 0.5 + rb.p) * r * (1 - off * 0.6), y = cx + Math.sin(a + t * 0.5 + rb.p) * r * (1 - off * 0.6);
+    if (document.hidden) return;
+    requestAnimationFrame(frame);
+    const busyNow = orbTarget > 0.4, fps = busyNow ? (mobile ? 30 : 45) : (mobile ? 12 : 24);
+    if (now - last < 1000 / fps) return;
+    const dt = Math.min(100, now - last); last = now; t += dt * 0.00035 * orbSpeed; orbEnergy += (orbTarget - orbEnergy) * 0.08;
+    const R = W * 0.3, cx = W / 2; g.clearRect(0, 0, W, W);
+    g.save(); g.translate(cx, cx); g.rotate(t * 0.2); g.drawImage(ring, -cx, -cx); g.restore();
+    g.globalCompositeOperation = 'lighter'; g.lineWidth = W / 280;
+    for (const rb of ribbons) for (let s = 0; s < strands; s++) {
+      g.beginPath(); const off = s * 0.06;
+      for (let i = 0; i <= pts; i++) {
+        const a = (i / pts) * Math.PI * 2;
+        const r = R * (1 + orbEnergy * 0.32 * Math.sin(rb.k * a + t * (2 + rb.k * 0.3) + rb.p + off * 3) + 0.06 * Math.sin(2 * a - t * 3 + s)) * (1 - off * 0.5);
+        const x = cx + Math.cos(a + t * 0.5 + rb.p) * r, y = cx + Math.sin(a + t * 0.5 + rb.p) * r;
         i ? g.lineTo(x, y) : g.moveTo(x, y);
       }
-      g.strokeStyle = `hsla(${rb.h + s * 2},95%,${58 + s * 2}%,${0.14 + 0.05 * (s % 3)})`; g.lineWidth = W / 300; g.stroke();
+      g.strokeStyle = `hsla(${rb.h + s * 3},95%,${60 + s * 3}%,${0.2 + 0.05 * (s % 3)})`; g.stroke();
     }
     g.globalCompositeOperation = 'source-over';
-    if (!document.hidden) requestAnimationFrame(frame);
   }
   requestAnimationFrame(frame);
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) { last = performance.now(); requestAnimationFrame(frame); } });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) requestAnimationFrame(frame); });
 })();
 function tick() {
   const d = new Date(); $('clock').textContent = fmtTime(d);
