@@ -218,6 +218,14 @@ export async function vaultList(sub) {
   } while (pageToken);
   return files.map((f) => ({ ...f, modified: +new Date(f.modifiedTime) }));
 }
+export async function vaultChildren(id) {
+  const out = []; let pageToken;
+  do {
+    const r = await api(`${D}?${qs({ q: `'${id}' in parents and trashed=false`, pageSize: 200, pageToken, fields: 'nextPageToken,files(id,name,mimeType,modifiedTime)' })}`);
+    out.push(...(r.files || [])); pageToken = r.nextPageToken;
+  } while (pageToken);
+  return out;
+}
 export async function vaultRead(id) { return (await api(`${D}/${id}?alt=media`, {}, true)).text(); }
 
 function multipart(meta, text) {
