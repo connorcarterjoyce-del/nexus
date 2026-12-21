@@ -1,0 +1,228 @@
+// Google integration: Gmail, Calendar, Drive & Docs, Tasks, plus the Obsidian vault folder in Drive.
+// Uses Google Identity Services in the browser. You supply your own OAuth Client ID (see README).
+
+const SCOPES = [
+  'https://www.googleapis.com/auth/gmail.readonly',
+  'https://www.googleapis.com/auth/gmail.compose',
+  'https://www.googleapis.com/auth/calendar.events',
+  'https://www.googleapis.com/auth/drive',
+  'https://www.googleapis.com/auth/tasks',
+].join(' ');
+
+let tokenClient = null, token = null, expiry = 0, pending = null;
+const listeners = new Set();
+export const onAuthChange = (fn) => listeners.add(fn);
+const emit = () => listeners.forEach((f) => f(isConnected()));
+
+export const clientId = () => localStorage.nxClientId || '';
+export const isConfigured = () => !!clientId();
+export const isConnected = () => !!token && Date.now() < expiry - 60_000;
+
+(function restore() {
+  try {
+    const s = JSON.parse(sessionStorage.nxTok || 'null');
+    if (s && Date.now() < s.expiry - 60_000) { token = s.token; expiry = s.expiry; }
+  } catch {}
+})();
+
+function loadGIS() {
+  if (window.google?.accounts?.oauth2) return Promise.resolve();
+  return new Promise((res, rej) => {
+    const s = document.createElement('script');
+    s.src = 'https://accounts.google.com/gsi/client'; s.async = true;
+    s.onload = res; s.onerror = () => rej(new Error('Could not load Google sign-in'));
+    document.head.appendChild(s);
+  });
+}
+
+export const preload = () => loadGIS().catch(() => {});
+
+// Must be called from a tap/click (browsers block the pop-up otherwise).
+export async function connect({ silent = false } = {}) {
+  if (!isConfigured()) throw new Error('Add your Google OAuth Client ID in Settings first.');
+  await loadGIS();
+  if (!tokenClient) {
+    tokenClient = google.accounts.oauth2.initTokenClient({
+      client_id: clientId(), scope: SCOPES, callback: () => {},
+    });
+  }
+  return new Promise((resolve, reject) => {
+    tokenClient.callback = (r) => {
+      if (r.error) { reject(new Error(r.error_description || r.error)); return; }
+      token = r.access_token; expiry = Date.now() + (r.expires_in || 3600) * 1000;
+      sessionStorage.nxTok = JSON.stringify({ token, expiry });
+      localStorage.nxGoogleOn = '1';
+      emit(); resolve(true);
+    };
+    tokenClient.error_callback = (e) => reject(new Error(e?.message || e?.type || 'Sign-in closed'));
+    tokenClient.requestAccessToken({ prompt: silent ? '' : (localStorage.nxGoogleOn ? '' : 'consent') });
+  });
+}
+
+export function disconnect() {
+  if (token && window.google?.accounts?.oauth2) google.accounts.oauth2.revoke(token, () => {});
+  token = null; expiry = 0; sessionStorage.removeItem('nxTok'); localStorage.removeItem('nxGoogleOn'); emit();
+}
+
+export class NeedsGoogle extends Error {}
+
+async function api(url, opts = {}, raw = false) {
+  if (!isConnected()) throw new NeedsGoogle('Google is not connected.');
+  const r = await fetch(url, { ...opts, headers: { Authorization: 'Bearer ' + token, ...(opts.headers || {}) } });
+  if (r.status === 401) { token = null; sessionStorage.removeItem('nxTok'); emit(); throw new NeedsGoogle('Google sign-in expired.'); }
+  if (!r.ok) {
+    let msg = r.status + ' ' + r.statusText;
+    try { msg = (await r.json()).error?.message || msg; } catch {}
+    throw new Error(msg);
+  }
+  if (raw) return r;
+  return r.status === 204 ? null : r.json();
+}
+const qs = (o) => new URLSearchParams(Object.entries(o).filter(([, v]) => v !== undefined && v !== '')).toString();
+
+/* ---------------- Gmail ---------------- */
+const G = 'https://gmail.googleapis.com/gmail/v1/users/me';
+const hdr = (m, n) => (m.payload?.headers || []).find((h) => h.name.toLowerCase() === n.toLowerCase())?.value || '';
+const b64d = (s) => { try { return new TextDecoder().decode(Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0))); } catch { return ''; } };
+const b64e = (s) => btoa(String.fromCharCode(...new TextEncoder().encode(s))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+
+export async function gmailList(q = 'in:inbox', max = 8) {
+  const l = await api(`${G}/messages?${qs({ q, maxResults: max })}`);
+  const ids = (l.messages || []).map((m) => m.id);
+  const msgs = await Promise.all(ids.map((id) => api(`${G}/messages/${id}?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date`)));
+  return msgs.map((m) => ({
+    id: m.id, threadId: m.threadId, from: hdr(m, 'From'), subject: hdr(m, 'Subject') || '(no subject)',
+    date: new Date(+m.internalDate), snippet: decodeEntities(m.snippet || ''), unread: (m.labelIds || []).includes('UNREAD'),
+  }));
+}
+
+function bodyText(p) {
+  if (!p) return '';
+  if (p.mimeType === 'text/plain' && p.body?.data) return b64d(p.body.data);
+  for (const part of p.parts || []) { const t = bodyText(part); if (t) return t; }
+  if (p.mimeType === 'text/html' && p.body?.data) return htmlToText(b64d(p.body.data));
+  return '';
+}
+export async function gmailRead(id) {
+  const m = await api(`${G}/messages/${id}?format=full`);
+  return { id, threadId: m.threadId, from: hdr(m, 'From'), to: hdr(m, 'To'), subject: hdr(m, 'Subject'), messageId: hdr(m, 'Message-ID'),
+    date: new Date(+m.internalDate), body: bodyText(m.payload).replace(/\n{3,}/g, '\n\n').trim().slice(0, 6000) };
+}
+
+export async function gmailDraft({ to, subject, body, threadId, inReplyTo }) {
+  const lines = [`To: ${to}`, `Subject: ${subject}`, 'Content-Type: text/plain; charset="UTF-8"'];
+  if (inReplyTo) lines.push(`In-Reply-To: ${inReplyTo}`, `References: ${inReplyTo}`);
+  const raw = b64e(lines.join('\r\n') + '\r\n\r\n' + body);
+  return api(`${G}/drafts`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ message: { raw, threadId } }) });
+}
+export const gmailSendDraft = (draftId) => api(`${G}/drafts/send`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: draftId }) });
+export const gmailDeleteDraft = (draftId) => api(`${G}/drafts/${draftId}`, { method: 'DELETE' });
+
+/* ---------------- Calendar ---------------- */
+const C = 'https://www.googleapis.com/calendar/v3/calendars/primary/events';
+export async function calList(from, to, q) {
+  const r = await api(`${C}?${qs({ timeMin: from.toISOString(), timeMax: to.toISOString(), singleEvents: true, orderBy: 'startTime', maxResults: 25, q })}`);
+  return (r.items || []).map((e) => ({ id: e.id, title: e.summary || '(busy)', start: new Date(e.start.dateTime || e.start.date), end: new Date(e.end.dateTime || e.end.date),
+    allDay: !e.start.dateTime, where: e.location || '', link: e.htmlLink }));
+}
+export async function calCreate({ title, start, end, allDay }) {
+  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const ymd = (d) => d.toLocaleDateString('en-CA');
+  const body = allDay ? { summary: title, start: { date: ymd(start) }, end: { date: ymd(new Date(+start + 864e5)) } }
+    : { summary: title, start: { dateTime: start.toISOString(), timeZone: tz }, end: { dateTime: end.toISOString(), timeZone: tz } };
+  return api(C, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+}
+export const calDelete = (id) => api(`${C}/${id}`, { method: 'DELETE' });
+
+/* ---------------- Tasks (Google Keep has no public API; reminders go to Google Tasks) ---------------- */
+const T = 'https://tasks.googleapis.com/tasks/v1';
+export async function tasksList() {
+  const r = await api(`${T}/lists/@default/tasks?${qs({ showCompleted: false, maxResults: 50 })}`);
+  return (r.items || []).filter((t) => t.title).map((t) => ({ id: t.id, title: t.title, due: t.due ? new Date(t.due) : null, notes: t.notes || '' }));
+}
+export const tasksAdd = ({ title, due, notes }) => api(`${T}/lists/@default/tasks`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ title, notes, due: due ? new Date(Date.UTC(due.getFullYear(), due.getMonth(), due.getDate())).toISOString() : undefined }) });
+export const tasksComplete = (id) => api(`${T}/lists/@default/tasks/${id}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ status: 'completed' }) });
+export const tasksDelete = (id) => api(`${T}/lists/@default/tasks/${id}`, { method: 'DELETE' });
+
+/* ---------------- Drive & Docs ---------------- */
+const D = 'https://www.googleapis.com/drive/v3/files';
+const DU = 'https://www.googleapis.com/upload/drive/v3/files';
+const esc = (s) => s.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+
+export async function driveSearch(text, max = 6) {
+  const q = `trashed=false and (name contains '${esc(text)}' or fullText contains '${esc(text)}')`;
+  const r = await api(`${D}?${qs({ q, pageSize: max, orderBy: 'modifiedTime desc', fields: 'files(id,name,mimeType,modifiedTime,webViewLink)' })}`);
+  return (r.files || []).map((f) => ({ ...f, modified: new Date(f.modifiedTime) }));
+}
+export async function driveRecent(max = 6) {
+  const r = await api(`${D}?${qs({ q: "trashed=false and mimeType!='application/vnd.google-apps.folder'", pageSize: max, orderBy: 'viewedByMeTime desc', fields: 'files(id,name,mimeType,modifiedTime,webViewLink)' })}`);
+  return (r.files || []).map((f) => ({ ...f, modified: new Date(f.modifiedTime) }));
+}
+export async function driveReadText(file) {
+  const g = 'application/vnd.google-apps.';
+  let r;
+  if (file.mimeType === g + 'document' || file.mimeType === g + 'presentation') r = await api(`${D}/${file.id}/export?mimeType=text/plain`, {}, true);
+  else if (file.mimeType === g + 'spreadsheet') r = await api(`${D}/${file.id}/export?mimeType=text/csv`, {}, true);
+  else if (/^text\/|json|markdown/.test(file.mimeType)) r = await api(`${D}/${file.id}?alt=media`, {}, true);
+  else return '';
+  return (await r.text()).slice(0, 8000);
+}
+
+/* ---------------- Vault (Markdown files in Drive, synced to Obsidian) ---------------- */
+const folderCache = {};
+async function folder(name, parent) {
+  const key = (parent || 'root') + '/' + name;
+  if (folderCache[key]) return folderCache[key];
+  const q = `name='${esc(name)}' and mimeType='application/vnd.google-apps.folder' and trashed=false and '${parent || 'root'}' in parents`;
+  const r = await api(`${D}?${qs({ q, fields: 'files(id)', pageSize: 1 })}`);
+  let id = r.files?.[0]?.id;
+  if (!id) id = (await api(D, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name, mimeType: 'application/vnd.google-apps.folder', parents: [parent || 'root'] }) })).id;
+  return (folderCache[key] = id);
+}
+export async function vaultFolder(sub) {
+  const root = await folder(localStorage.nxVaultName || 'Nexus');
+  return sub ? folder(sub, root) : root;
+}
+export const resetFolderCache = () => { for (const k in folderCache) delete folderCache[k]; };
+
+export async function vaultList(sub) {
+  const parent = await vaultFolder(sub);
+  const files = []; let pageToken;
+  do {
+    const r = await api(`${D}?${qs({ q: `'${parent}' in parents and trashed=false and name contains '.md'`, pageSize: 200, pageToken, fields: 'nextPageToken,files(id,name,modifiedTime)' })}`);
+    files.push(...(r.files || [])); pageToken = r.nextPageToken;
+  } while (pageToken);
+  return files.map((f) => ({ ...f, modified: +new Date(f.modifiedTime) }));
+}
+export async function vaultRead(id) { return (await api(`${D}/${id}?alt=media`, {}, true)).text(); }
+
+function multipart(meta, text) {
+  const boundary = 'nx' + Math.random().toString(36).slice(2);
+  const body = `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(meta)}\r\n--${boundary}\r\nContent-Type: text/markdown; charset=UTF-8\r\n\r\n${text}\r\n--${boundary}--`;
+  return { headers: { 'Content-Type': `multipart/related; boundary=${boundary}` }, body };
+}
+export async function vaultWrite({ id, sub, name, text }) {
+  if (id) {
+    try {
+      const r = await api(`${DU}/${id}?uploadType=multipart&fields=id,modifiedTime,trashed`, { method: 'PATCH', ...multipart({ name }, text) });
+      if (!r.trashed) return { id: r.id, modified: +new Date(r.modifiedTime) };
+    } catch (e) { if (!/404|not found/i.test(e.message)) throw e; }
+  }
+  const parent = await vaultFolder(sub);
+  const r = await api(`${DU}?uploadType=multipart&fields=id,modifiedTime`, { method: 'POST', ...multipart({ name, parents: [parent], mimeType: 'text/markdown' }, text) });
+  return { id: r.id, modified: +new Date(r.modifiedTime) };
+}
+export async function vaultTrash(id) {
+  try { await api(`${D}/${id}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ trashed: true }) }); }
+  catch (e) { if (!/404|not found/i.test(e.message)) throw e; }
+}
+
+/* ---------------- helpers ---------------- */
+function decodeEntities(s) { const t = document.createElement('textarea'); t.innerHTML = s; return t.value; }
+function htmlToText(h) {
+  const d = new DOMParser().parseFromString(h, 'text/html');
+  d.querySelectorAll('script,style').forEach((n) => n.remove());
+  return (d.body?.innerText || d.body?.textContent || '').trim();
+}
