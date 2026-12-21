@@ -144,6 +144,7 @@ export async function gmailDraft({ to, subject, body, threadId, inReplyTo }) {
   return api(`${G}/drafts`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ message: { raw, threadId } }) });
 }
 export const gmailSendDraft = (draftId) => api(`${G}/drafts/send`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id: draftId }) });
+export async function inboxUnread() { const l = await api(`${G}/labels/INBOX`); return l.threadsUnread ?? l.messagesUnread ?? 0; }
 export async function gmailIds(q, max = 200) {
   const ids = []; let pageToken;
   do { const r = await api(`${G}/messages?${qs({ q, maxResults: Math.min(100, max - ids.length), pageToken })}`); ids.push(...(r.messages || []).map((m) => m.id)); pageToken = r.nextPageToken; } while (pageToken && ids.length < max);

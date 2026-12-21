@@ -2,6 +2,7 @@
 let chrono = null; // date parsing, loaded in the background so a slow network can't stop the app starting
 import('https://cdn.jsdelivr.net/npm/chrono-node@2.10.3/+esm').then((m) => (chrono = m)).catch((e) => console.warn('chrono', e));
 import * as G from './google.js';
+import { LiveSession, LIVE_MODELS } from './live.js';
 
 /* ============================== basics ============================== */
 const $ = (id) => document.getElementById(id);
@@ -1110,7 +1111,7 @@ async function ask(text, prefill = false, images = []) {
 }
 
 /* ============================== status, orb, clock ============================== */
-let orbEnergy = 0.35, orbTarget = 0.35, orbSpeed = 1;
+let orbEnergy = 0.35, orbTarget = 0.35, orbSpeed = 1, liveLevel = null;
 function setStatus(s, label) {
   const el = $('status'); el.dataset.s = s; el.textContent = label || (s === 'ready' ? 'Ready' : s);
   orbTarget = { ready: 0.35, think: 0.8, listen: 0.65, speak: 0.7, err: 0.2 }[s] ?? 0.35; orbSpeed = s === 'think' ? 2.2 : s === 'speak' ? 1.6 : 1;
@@ -1132,9 +1133,10 @@ function setStatus(s, label) {
   function frame(now) {
     if (document.hidden) return;
     requestAnimationFrame(frame);
-    const busyNow = orbTarget > 0.4, fps = busyNow ? (mobile ? 30 : 45) : (mobile ? 12 : 24);
+    const busyNow = orbTarget > 0.4 || liveLevel !== null, fps = busyNow ? (mobile ? 30 : 45) : (mobile ? 12 : 24);
     if (now - last < 1000 / fps) return;
-    const dt = Math.min(100, now - last); last = now; t += dt * 0.00035 * orbSpeed; orbEnergy += (orbTarget - orbEnergy) * 0.08;
+    const dt = Math.min(100, now - last); last = now; t += dt * 0.00035 * orbSpeed;
+    const tgt = liveLevel !== null ? 0.3 + Math.min(1, liveLevel) * 0.9 : orbTarget; orbEnergy += (tgt - orbEnergy) * (liveLevel !== null ? 0.3 : 0.08);
     const R = W * 0.3, cx = W / 2; g.clearRect(0, 0, W, W);
     g.save(); g.translate(cx, cx); g.rotate(t * 0.2); g.drawImage(ring, -cx, -cx); g.restore();
     g.globalCompositeOperation = 'lighter'; g.lineWidth = W / 280;
@@ -1476,7 +1478,7 @@ let loadPct = 0;
 function setLoadPct(p) { loadPct = p; const i = document.querySelector('#mBar i'); if (i) i.style.width = p + '%'; const t = document.querySelector('#mPct'); if (t) t.textContent = Math.round(p) + '%'; updateModelLabel(); }
 function updateModelLabel() {
   const spec = MODELS.find((m) => m.id === ai.model);
-  const t = ai.loading ? `Loading ${Math.round(loadPct)}%` : ai.model ? (spec ? spec.label : 'Custom') + ' model' : 'No model';
+  const t = gemOn() ? 'Brain: Gemini' : ai.loading ? `Loading ${Math.round(loadPct)}%` : ai.model ? (spec ? spec.label : 'Custom') + ' model' : 'No model';
   $('modelT').textContent = t; $('mModelT').textContent = t;
 }
 function renderModels() {
@@ -1595,6 +1597,84 @@ $('syncBtn').onclick = async () => {
   if (!G.isConnected() && !L.ready) { if (L.handle || !G.isConfigured()) { renderSettings(); return; } if (!(await connectGoogle())) return; }
   syncNow();
 };
+
+
+/* ============================== Live conversation (Gemini Live) ============================== */
+let live = null;
+async function startLive() {
+  if (!gemOn()) { toast('Live conversation needs the Gemini brain. Add your key in Settings → Brain.', 5000); renderSettings(); return; }
+  if (live) return stopLive();
+  stopSpeaking(); stopWake(); if (rec) rec.stop();
+  document.body.classList.add('live', 'chatting'); $('liveBtn').classList.add('on'); $('camLive').classList.remove('hide');
+  setStatus('listen', 'Live · connecting');
+  let userEl = null, botEl = null, userTxt = '', botTxt = '', cards = [];
+  const flush = async () => {
+    if (userTxt.trim()) await logTurn('user', userTxt.trim());
+    if (botTxt.trim()) { await logTurn('bot', botTxt.trim()); GEM.convo.push({ role: 'user', parts: [{ text: userTxt.trim() || '(spoke)' }] }, { role: 'model', parts: [{ text: botTxt.trim() }] }); }
+    if (cards.length && botEl) addCards(botEl, cards);
+    userEl = botEl = null; userTxt = botTxt = ''; cards = [];
+  };
+  const sp = speaker();
+  live = new LiveSession({
+    key: gemKey(), models: LIVE_MODELS, voice: sp.startsWith('gemini:') ? sp.slice(7) : (dry() ? 'Charon' : 'Sulafat'), tools: TOOLS,
+    system: async () => (await jarvisSystem()) + `\n\nYou are now in a live, real-time spoken conversation. Speak naturally and briefly, like JARVIS: usually one or two sentences, then stop and let ${name()} talk. Don't read out lists; summarise. If he interrupts, stop and listen. You may be shown his camera: describe only what's relevant.`,
+    greeting: `[${name()} just started a live conversation. Greet him in a few words and ask what he needs.]`,
+    onTool: (fn, args) => { setStatus('think', 'Live · ' + (TOOL_LABEL[fn] || 'working')); return runTool(fn, args, cards).catch((e) => ({ error: e instanceof G.NeedsGoogle ? 'Google is not connected. Tell him to tap Google to sign in.' : e.message })); },
+    onUser: (t) => { if (botEl) flush(); userTxt += t; if (!userEl) userEl = addMsg('user', ''); userEl.querySelector('.tx').textContent = userTxt.trim(); log.scrollTop = log.scrollHeight; },
+    onModel: (t) => { botTxt += t; if (!botEl) botEl = addMsg('bot', ''); botEl.querySelector('.tx').innerHTML = md(botTxt.trim()); log.scrollTop = log.scrollHeight; },
+    onTurnDone: () => { flush(); if (live) setStatus('listen', 'Live · listening'); },
+    onLevel: (l) => { liveLevel = l; },
+    onState: (st) => { if (st === 'off') return; setStatus(st === 'speaking' ? 'speak' : st === 'working' ? 'think' : 'listen', 'Live · ' + ({ listening: 'listening', speaking: 'speaking', working: 'working' }[st] || st)); },
+    onClose: (why) => { toast('Live conversation ended: ' + why, 6000); stopLive(); },
+  });
+  try { await live.start(); }
+  catch (e) { toast(/Permission|NotAllowed/i.test(e.name + e.message) ? 'Allow the microphone to talk to Nexus live.' : 'Live: ' + e.message, 6000); stopLive(); }
+}
+function stopLive() {
+  const l = live; live = null; liveLevel = null; l?.stop();
+  document.body.classList.remove('live'); $('liveBtn').classList.remove('on'); $('camLive').classList.add('hide'); $('camLive').classList.remove('on');
+  setStatus('ready'); setTimeout(startWake, 800);
+}
+$('liveBtn').onclick = startLive;
+$('orb').parentElement.style.cursor = 'pointer';
+$('orb').parentElement.onclick = () => { unlockAudio(); startLive(); };
+$('camLive').onclick = async () => {
+  if (!live) return;
+  try { const on = await live.camera(!live.cam); $('camLive').classList.toggle('on', on); toast(on ? 'Nexus can see through your camera' : 'Camera off'); }
+  catch (e) { toast('Camera: ' + e.message); }
+};
+
+/* ============================== HUD ============================== */
+const hudSay = (e) => { const t = e.target.closest('[data-say]'); if (t) { unlockAudio(); live ? live.sendText(t.dataset.say) : ask(t.dataset.say); } };
+['hudNext', 'hudMail', 'hudTasks', 'hudStrip'].forEach((id) => $(id).addEventListener('click', hudSay));
+let hudEvents = [], hudAt = 0;
+function rel(ms) { const m = Math.round(ms / 6e4); if (m < 1) return 'now'; if (m < 60) return `in ${m} min`; const h = Math.floor(m / 60), r = m % 60; return h < 24 ? `in ${h}h${r ? ' ' + r + 'm' : ''}` : 'tomorrow'; }
+function drawNext() {
+  const now = Date.now(); const e = hudEvents.find((x) => !x.allDay && +x.end > now) || hudEvents.find((x) => x.allDay);
+  if (!G.isConnected()) { $('hNextT').textContent = '—'; $('hNextS').textContent = 'Connect Google to see your day'; $('mNext').textContent = '—'; return; }
+  if (!e) { $('hNextT').textContent = 'Clear'; $('hNextS').textContent = 'Nothing else in the next 24 hours'; $('mNext').textContent = 'Clear'; $('hNextBar').style.width = '0'; return; }
+  const live = +e.start <= now;
+  $('hNextT').textContent = e.title;
+  $('hNextS').textContent = e.allDay ? 'All day' : live ? `Now · ends ${fmtTime(e.end)}` : `${fmtTime(e.start)} · ${rel(e.start - now)}${e.where ? ' · ' + e.where : ''}`;
+  $('mNext').textContent = e.allDay ? e.title : `${fmtTime(e.start)} ${e.title}`;
+  $('hNextBar').style.width = live ? Math.min(100, ((now - e.start) / (e.end - e.start)) * 100) + '%' : Math.max(0, 100 - ((e.start - now) / 36e5) * 100) + '%';
+}
+async function hudRefresh(force) {
+  if (!G.isConnected()) { drawNext(); return; }
+  const now = Date.now();
+  try {
+    if (force || now - hudAt > 5 * 6e4) {
+      hudAt = now;
+      const [evs, unread, tasks] = await Promise.all([G.calList(new Date(now - 36e5), new Date(now + 864e5)).catch(() => hudEvents), G.inboxUnread().catch(() => null), G.tasksList().catch(() => null)]);
+      hudEvents = evs;
+      if (unread !== null) { $('hMail').textContent = unread; $('mMail').textContent = unread; }
+      if (tasks) { $('hTasks').textContent = tasks.length; $('mTasks').textContent = tasks.length; const due = tasks.filter((t) => t.due).sort((a, b) => a.due - b.due)[0]; $('hTasksS').textContent = due ? 'next: ' + due.title : 'open'; }
+    }
+  } catch (e) { console.warn('hud', e); }
+  drawNext();
+}
+setInterval(() => hudRefresh(false), 6e4); setTimeout(() => hudRefresh(true), 2500);
+G.onAuthChange((c) => c && hudRefresh(true));
 
 /* ============================== proactive nudges ============================== */
 // Gemini reads each new email (sender, subject, preview) and decides whether it's worth interrupting Connor.
