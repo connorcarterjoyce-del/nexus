@@ -101,17 +101,17 @@ const cos = (a, b) => { let s = 0; for (let i = 0; i < a.length; i++) s += a[i] 
 async function items(kind) { return (await idb.all('items')).filter((i) => !i.deleted && (!kind || i.kind === kind)); }
 async function addItem(kind, body, extra = {}) {
   const now = Date.now();
-  const it = { id: uid(), kind, body: body.trim(), created: now, updated: now, dirty: true, ...extra };
+  const it = { id: uid(), kind, body: body.trim(), created: now, updated: now, dirty: true, ldirty: true, ...extra };
   const v = await embed([it.body]); if (v) it.vec = v[0];
   await idb.put('items', it); scheduleSync(); return it;
 }
 async function updateItem(it, patch) {
-  Object.assign(it, patch, { updated: Date.now(), dirty: true });
+  Object.assign(it, patch, { updated: Date.now(), dirty: true, ldirty: true });
   if (patch.body) { const v = await embed([it.body]); if (v) it.vec = v[0]; }
   await idb.put('items', it); scheduleSync(); return it;
 }
 async function removeItem(it) {
-  if (it.driveId) await idb.put('items', { ...it, deleted: true, dirty: true }); else await idb.del('items', it.id);
+  if (it.driveId || it.lfile) await idb.put('items', { ...it, deleted: true, dirty: !!it.driveId, ldirty: !!it.lfile }); else await idb.del('items', it.id);
   scheduleSync();
 }
 async function backfillVectors() {
@@ -149,68 +149,161 @@ function fromMarkdown(text) {
   return { meta, body: body.trim() };
 }
 
-/* ---------- Drive ↔ Obsidian sync ---------- */
+/* ---------- Sync: Google Drive and/or a local Obsidian folder ---------- */
+// Each item tracks two copies: `dirty` = needs pushing to Drive, `ldirty` = needs writing to the local vault folder.
 let syncTimer = null, syncing = false;
-function scheduleSync(ms = 4000) { clearTimeout(syncTimer); if (G.isConnected()) syncTimer = setTimeout(syncNow, ms); }
+const localReady = () => L.ready;
+let syncDue = 0;
+function scheduleSync(ms = 4000) {
+  if (!(G.isConnected() || localReady())) return;
+  const due = Date.now() + ms; if (syncTimer && syncDue <= due) return; // keep an earlier sync that's already pending
+  clearTimeout(syncTimer); syncDue = due; syncTimer = setTimeout(() => { syncTimer = null; syncNow(); }, ms);
+}
 function setSync(state, text) { const b = $('syncBtn'); b.dataset.state = state; $('syncTxt').textContent = text; }
+function idleLabel() {
+  if (L.handle && !L.ready) return ['off', 'Allow folder'];
+  if (G.isConnected() || L.ready) return ['ok', 'Synced'];
+  return ['off', G.isConfigured() || L.handle ? 'Not synced' : 'Offline'];
+}
 async function syncNow() {
-  if (syncing) return; if (!G.isConnected()) { setSync('off', G.isConfigured() ? 'Not synced' : 'Offline'); return; }
+  if (syncing) return;
+  if (!G.isConnected() && !localReady()) { setSync(...idleLabel()); return; }
   syncing = true; setSync('busy', 'Syncing');
+  const problems = [];
   try {
-    const all = await idb.all('items');
-    for (const [kind, sub] of Object.entries(KINDS)) {
-      const locals = all.filter((i) => i.kind === kind);
-      for (const it of locals.filter((i) => i.deleted)) { if (it.driveId) await G.vaultTrash(it.driveId); await idb.del('items', it.id); }
-      const pushed = new Set();
-      for (const it of locals.filter((i) => i.dirty && !i.deleted)) {
-        const fn = fileName(it);
-        const r = await G.vaultWrite({ id: it.driveId, sub, name: fn, text: toMarkdown(it) });
-        Object.assign(it, { driveId: r.id, remoteMod: r.modified, dirty: false, fileName: fn }); await idb.put('items', it); pushed.add(it.id);
-      }
-      const remote = await G.vaultList(sub), ids = new Set(remote.map((f) => f.id));
-      const byDrive = new Map(locals.filter((i) => i.driveId && !i.deleted).map((i) => [i.driveId, i]));
-      const byId = new Map(locals.map((i) => [i.id, i]));
-      for (const f of remote) {
-        const l = byDrive.get(f.id);
-        if (l && (l.dirty || f.modified <= (l.remoteMod || 0) + 1500)) continue;
-        const { meta, body } = fromMarkdown(await G.vaultRead(f.id));
-        if (!body) continue;
-        const v = (await embed([body]))?.[0];
-        const tgt = l || byId.get(meta.nexus_id);
-        if (tgt) Object.assign(tgt, { body, driveId: f.id, remoteMod: f.modified, updated: Date.now(), vec: v || tgt.vec, deleted: false, fileName: f.name });
-        const it = tgt || { id: meta.nexus_id || uid(), kind, body, created: Date.parse(meta.created) || f.modified, updated: f.modified, driveId: f.id, remoteMod: f.modified, vec: v, fileName: f.name };
-        if (meta.due) it.due = Date.parse(meta.due) || it.due;
-        await idb.put('items', it);
-      }
-      for (const l of byDrive.values()) if (!ids.has(l.driveId) && !l.dirty && !pushed.has(l.id)) await idb.del('items', l.id); // deleted in Obsidian
-    }
-    await writeProfileNote(); await writeJournal();
-    LS.nxLastSync = Date.now(); setSync('ok', 'Synced');
-  } catch (e) {
-    console.error(e); setSync('err', 'Sync failed');
-    if (!(e instanceof G.NeedsGoogle)) toast('Sync problem: ' + e.message, 5000);
+    if (G.isConnected()) { try { await syncDrive(); } catch (e) { console.error(e); if (!(e instanceof G.NeedsGoogle)) problems.push('Drive: ' + e.message); } }
+    if (localReady()) { try { await syncLocal(); } catch (e) { console.error(e); problems.push('Obsidian folder: ' + e.message); if (e.name === 'NotAllowedError') L.ready = false; } }
+    // tombstones that both sides have dealt with can go
+    for (const it of await idb.all('items')) if (it.deleted && !it.driveId && !it.lfile) await idb.del('items', it.id);
+    if (problems.length) { setSync('err', 'Sync failed'); toast('Sync problem — ' + problems.join('; '), 6000); }
+    else { LS.nxLastSync = Date.now(); setSync(...idleLabel()); }
   } finally { syncing = false; }
 }
-async function writeProfileNote() {
+
+async function syncDrive() {
+  const all = await idb.all('items');
+  for (const [kind, sub] of Object.entries(KINDS)) {
+    const locals = all.filter((i) => i.kind === kind);
+    for (const it of locals.filter((i) => i.deleted && i.driveId)) { await G.vaultTrash(it.driveId); it.driveId = null; it.dirty = false; await idb.put('items', it); }
+    const pushed = new Set();
+    for (const it of locals.filter((i) => i.dirty && !i.deleted)) {
+      const fn = fileName(it);
+      const r = await G.vaultWrite({ id: it.driveId, sub, name: fn, text: toMarkdown(it) });
+      Object.assign(it, { driveId: r.id, remoteMod: r.modified, dirty: false, fileName: fn }); await idb.put('items', it); pushed.add(it.id);
+    }
+    const remote = await G.vaultList(sub), ids = new Set(remote.map((f) => f.id));
+    const byDrive = new Map(locals.filter((i) => i.driveId && !i.deleted).map((i) => [i.driveId, i]));
+    const byId = new Map(locals.map((i) => [i.id, i]));
+    for (const f of remote) {
+      const l = byDrive.get(f.id);
+      if (l && (l.dirty || f.modified <= (l.remoteMod || 0) + 1500)) continue;
+      const { meta, body } = fromMarkdown(await G.vaultRead(f.id));
+      if (!body) continue;
+      const v = (await embed([body]))?.[0];
+      const tgt = l || byId.get(meta.nexus_id);
+      if (tgt) Object.assign(tgt, { body, driveId: f.id, remoteMod: f.modified, updated: Date.now(), vec: v || tgt.vec, deleted: false, fileName: f.name, ldirty: true });
+      const it = tgt || { id: meta.nexus_id || uid(), kind, body, created: Date.parse(meta.created) || f.modified, updated: f.modified, driveId: f.id, remoteMod: f.modified, vec: v, fileName: f.name, ldirty: true };
+      if (meta.due) it.due = Date.parse(meta.due) || it.due;
+      await idb.put('items', it);
+    }
+    for (const l of byDrive.values()) if (!ids.has(l.driveId) && !l.dirty && !pushed.has(l.id)) { // deleted on the Drive side
+      Object.assign(l, { deleted: true, driveId: null, dirty: false, ldirty: true }); await idb.put('items', l);
+    }
+  }
+  const prof = await profileNote();
+  const prev = await kv.get('profileNote');
+  if (!(prev?.id && prev.hash === prof.hash)) { const r = await G.vaultWrite({ id: prev?.id, sub: null, name: prof.name, text: prof.text }); await kv.set('profileNote', { id: r.id, hash: prof.hash }); }
+  const j = await journalNote();
+  if (j) { const key = 'journal:' + j.date, p = await kv.get(key); if (p?.count !== j.count) { const r = await G.vaultWrite({ id: p?.id, sub: 'Journal', name: j.name, text: j.text }); await kv.set(key, { id: r.id, count: j.count }); } }
+}
+
+/* ---------- local Obsidian folder (Chrome/Edge on a computer; no installs) ---------- */
+const L = { handle: null, ready: false, supported: 'showDirectoryPicker' in window };
+async function lDir(...parts) {
+  let d = L.handle;
+  for (const p of parts) d = await d.getDirectoryHandle(p, { create: true });
+  return d;
+}
+async function lWrite(dir, name, text) {
+  const fh = await dir.getFileHandle(name, { create: true }); const w = await fh.createWritable();
+  await w.write(text); await w.close(); return (await fh.getFile()).lastModified;
+}
+async function lRemove(dir, name) { try { await dir.removeEntry(name); } catch (e) { if (e.name !== 'NotFoundError') throw e; } }
+const nexusFolder = () => LS.nxVaultName || 'Nexus';
+async function syncLocal() {
+  const all = await idb.all('items');
+  for (const [kind, sub] of Object.entries(KINDS)) {
+    const dir = await lDir(nexusFolder(), sub);
+    const locals = all.filter((i) => i.kind === kind);
+    for (const it of locals.filter((i) => i.deleted && i.lfile)) { await lRemove(dir, it.lfile); it.lfile = null; it.ldirty = false; await idb.put('items', it); }
+    const pushed = new Set();
+    for (const it of locals.filter((i) => !i.deleted && (i.ldirty || !i.lfile))) {
+      const name = it.lfile || fileName(it);
+      it.lmod = await lWrite(dir, name, toMarkdown(it)); Object.assign(it, { lfile: name, ldirty: false }); if (!it.fileName) it.fileName = name;
+      await idb.put('items', it); pushed.add(it.id);
+    }
+    const seen = new Set(); const byFile = new Map(locals.filter((i) => i.lfile && !i.deleted).map((i) => [i.lfile, i])); const byId = new Map(locals.map((i) => [i.id, i]));
+    for await (const [name, h] of dir.entries()) {
+      if (h.kind !== 'file' || !name.endsWith('.md')) continue;
+      seen.add(name);
+      const l = byFile.get(name), f = await h.getFile();
+      if (l && (l.ldirty || f.lastModified <= (l.lmod || 0) + 1500)) continue;
+      const { meta, body } = fromMarkdown(await f.text()); if (!body) continue;
+      const v = (await embed([body]))?.[0];
+      const tgt = l || (meta.nexus_id && byId.get(meta.nexus_id));
+      if (tgt) Object.assign(tgt, { body, lfile: name, lmod: f.lastModified, updated: Date.now(), vec: v || tgt.vec, deleted: false, dirty: true });
+      const it = tgt || { id: meta.nexus_id || uid(), kind, body, created: Date.parse(meta.created) || f.lastModified, updated: f.lastModified, lfile: name, lmod: f.lastModified, fileName: name, vec: v, dirty: true };
+      if (meta.due) it.due = Date.parse(meta.due) || it.due;
+      await idb.put('items', it);
+    }
+    for (const l of byFile.values()) if (!seen.has(l.lfile) && !l.ldirty && !pushed.has(l.id)) { // deleted in Obsidian
+      Object.assign(l, { deleted: true, lfile: null, ldirty: false, dirty: !!l.driveId }); await idb.put('items', l);
+    }
+  }
+  const root = await lDir(nexusFolder());
+  const prof = await profileNote(), pk = await kv.get('lprofile');
+  if (pk !== prof.hash) { await lWrite(root, prof.name, prof.text); await kv.set('lprofile', prof.hash); }
+  const j = await journalNote();
+  if (j) { const key = 'ljournal:' + j.date; if ((await kv.get(key)) !== j.count) { await lWrite(await lDir(nexusFolder(), 'Journal'), j.name, j.text); await kv.set(key, j.count); } }
+}
+async function initLocal() {
+  if (!L.supported) return;
+  L.handle = (await kv.get('vaultHandle')) || null;
+  if (L.handle && typeof L.handle.getDirectoryHandle !== 'function') { L.handle = null; await idb.del('kv', 'vaultHandle'); toast('Please choose your Obsidian folder again in Settings.', 5000); }
+  try { if (L.handle) L.ready = typeof L.handle.queryPermission !== 'function' || (await L.handle.queryPermission({ mode: 'readwrite' })) === 'granted'; } catch { L.ready = false; }
+  setSync(...idleLabel());
+}
+// Needs a tap: Chrome asks the person to allow the folder.
+async function allowLocal() {
+  if (!L.handle) return false;
+  try { L.ready = typeof L.handle.requestPermission !== 'function' || (await L.handle.requestPermission({ mode: 'readwrite' })) === 'granted'; } catch { L.ready = false; }
+  setSync(...idleLabel()); return L.ready;
+}
+async function pickLocal() {
+  if (!L.supported) { toast('Choosing a folder needs Chrome or Edge on a computer.', 5000); return false; }
+  try {
+    const h = await window.showDirectoryPicker({ id: 'nexus-vault', mode: 'readwrite', startIn: 'documents' });
+    L.handle = h; await kv.set('vaultHandle', h); for (const k of await idbKeys()) if (/^l(profile|journal:)/.test(k)) await idb.del('kv', k);
+    for (const it of await idb.all('items')) { if (it.lfile || it.lmod) { it.lfile = null; it.lmod = 0; await idb.put('items', it); } }
+    L.ready = true; toast(`Saving to "${h.name}/${nexusFolder()}"`); await syncNow(); return true;
+  } catch (e) { if (e.name !== 'AbortError') toast('Folder: ' + e.message, 5000); return false; }
+}
+async function forgetLocal() { L.handle = null; L.ready = false; await idb.del('kv', 'vaultHandle'); setSync(...idleLabel()); }
+const idbKeys = () => tx('kv', 'readonly', (s) => s.getAllKeys());
+
+async function profileNote() {
   const mem = (await items('memory')).sort((a, b) => a.created - b.created);
   const text = `---\ntags: [nexus]\nupdated: ${new Date().toISOString()}\n---\n# About ${name()}\n\nEverything Nexus has remembered. Edit or delete the notes in **Memory/** and Nexus will pick up the change.\n\n` +
-    mem.map((m) => `- ${m.body.replace(/\n/g, ' ')} — [[Memory/${fileName(m).replace(/\.md$/, '')}|note]]`).join('\n') + '\n';
-  const hash = name() + ':' + mem.map((m) => m.id + m.updated).join('|');
-  const prev = await kv.get('profileNote');
-  if (prev?.id && prev.hash === hash) return;
-  const r = await G.vaultWrite({ id: prev?.id, sub: null, name: `About ${name()}.md`, text });
-  await kv.set('profileNote', { id: r.id, hash });
+    mem.map((m) => `- ${m.body.replace(/\n/g, ' ')} — [[Memory/${(m.lfile || fileName(m)).replace(/\.md$/, '')}|note]]`).join('\n') + '\n';
+  return { name: `About ${name()}.md`, text, hash: name() + ':' + mem.map((m) => m.id + m.updated).join('|') };
 }
-async function writeJournal() {
+async function journalNote() {
   const today = new Date().toLocaleDateString('en-CA');
   const msgs = (await idb.all('chats')).filter((c) => new Date(c.t).toLocaleDateString('en-CA') === today).sort((a, b) => a.t - b.t);
-  if (!msgs.length) return;
-  const key = 'journal:' + today, prev = await kv.get(key);
-  if (prev?.count === msgs.length) return;
+  if (!msgs.length) return null;
   const text = `---\ntags: [nexus, journal]\ndate: ${today}\n---\n# Nexus journal — ${new Date().toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })}\n\n` +
     msgs.map((m) => `**${m.role === 'user' ? name() : 'Nexus'}** (${fmtTime(new Date(m.t))}): ${m.text.replace(/\n+/g, ' ')}`).join('\n\n') + '\n';
-  const r = await G.vaultWrite({ id: prev?.id, sub: 'Journal', name: `${today}.md`, text });
-  await kv.set(key, { id: r.id, count: msgs.length });
+  return { date: today, name: `${today}.md`, text, count: msgs.length };
 }
 
 /* ============================== conversation store ============================== */
@@ -653,7 +746,7 @@ async function openLibrary(kind = libKind) {
   const L = b.querySelector('#itList');
   for (const it of list) {
     const row = document.createElement('div'); row.className = 'item';
-    row.innerHTML = `<div class="x"><div class="body">${esc(it.body)}</div><div class="m">${it.due ? '⏰ ' + fmtDay(new Date(it.due)) + ' ' + fmtTime(new Date(it.due)) + ' · ' : ''}${fmtWhen(new Date(it.updated))}${it.driveId ? ' · in vault' : ''}</div></div><button class="btn" data-a="edit">Edit</button><button class="btn danger" data-a="del">Delete</button>`;
+    row.innerHTML = `<div class="x"><div class="body">${esc(it.body)}</div><div class="m">${it.due ? '⏰ ' + fmtDay(new Date(it.due)) + ' ' + fmtTime(new Date(it.due)) + ' · ' : ''}${fmtWhen(new Date(it.updated))}${it.driveId || it.lfile ? ' · in vault' : ''}</div></div><button class="btn" data-a="edit">Edit</button><button class="btn danger" data-a="del">Delete</button>`;
     row.querySelector('[data-a=del]').onclick = async () => { await removeItem(it); if (it.taskId && G.isConnected()) G.tasksDelete(it.taskId).catch(() => {}); row.remove(); };
     row.querySelector('[data-a=edit]').onclick = () => {
       const x = row.querySelector('.x'); x.innerHTML = `<textarea class="field">${esc(it.body)}</textarea>`; const ta = x.firstChild; ta.focus();
@@ -725,9 +818,12 @@ function renderSettings() {
     <div class="row"><input class="field" id="sCid" placeholder="OAuth Client ID (…apps.googleusercontent.com)" value="${esc(LS.nxClientId || '')}"></div>
     <div class="row"><button class="btn primary" id="sConn">${G.isConnected() ? 'Reconnect' : 'Connect Google'}</button>${G.isConnected() ? '<button class="btn danger" id="sDisc">Disconnect</button>' : ''}<span class="small">${G.isConnected() ? 'Connected' : 'Not connected'}</span></div>
     <div class="sec">Obsidian vault</div>
-    <p class="help">Everything Nexus knows is saved as Markdown in a Google Drive folder: Memory/, Notes/, Reminders/, Journal/ and "About ${esc(name())}.md". Sync that folder into Obsidian (the guide shows how) and edits you make in Obsidian flow back to Nexus.</p>
-    <div class="row"><input class="field" id="sVault" placeholder="Drive folder name" value="${esc(LS.nxVaultName || 'Nexus')}" style="flex:1"><button class="btn" id="sSync">Sync now</button></div>
-    <div class="small">Last synced: ${last}</div>
+    <p class="help">Everything Nexus knows is saved as Markdown notes: Memory/, Notes/, Reminders/, Journal/ and "About ${esc(name())}.md", inside a folder called "${esc(LS.nxVaultName || 'Nexus')}". Edits and deletions you make in Obsidian flow back to Nexus.</p>
+    ${L.supported ? `<div class="row"><button class="btn primary" id="sPick">${L.handle ? 'Change Obsidian folder' : 'Choose Obsidian vault folder'}</button>${L.handle ? `${L.ready ? '' : '<button class="btn" id="sAllow">Allow access</button>'}<button class="btn danger" id="sForget">Stop</button>` : ''}</div>
+    <div class="small">${L.handle ? `Saving to: <b>${esc(L.handle.name)}/${esc(LS.nxVaultName || 'Nexus')}</b>${L.ready ? '' : ' (tap Allow access, Chrome asks once per visit)'}` : 'Pick your Obsidian vault folder on this computer. Nothing to install.'}</div>`
+      : `<p class="help">On this device Nexus can't write to a folder directly (that needs Chrome or Edge on a computer), so it uses the Google Drive copy below.</p>`}
+    <div class="row"><input class="field" id="sVault" placeholder="Folder name inside the vault / Drive" value="${esc(LS.nxVaultName || 'Nexus')}" style="flex:1"><button class="btn" id="sSync">Sync now</button></div>
+    <div class="small">Also copied to Google Drive when Google is connected. Last synced: ${last}</div>
     <div class="sec">Voice</div>
     <label class="tg">Speak replies<input type="checkbox" id="sVoice" ${voiceOn ? 'checked' : ''}></label>
     <div class="row"><select class="field" id="sSpk"><option value="">Automatic · British English</option>${vs.map((v) => `<option ${v.name === LS.nxSpeaker ? 'selected' : ''}>${esc(v.name)}</option>`).join('')}</select></div>
@@ -746,7 +842,10 @@ function renderSettings() {
   b.querySelector('#sVoice').onchange = (e) => { voiceOn = e.target.checked; LS.nxVoice = voiceOn ? 'on' : 'off'; updateVoice(); };
   b.querySelector('#sConn').onclick = async () => { LS.nxClientId = b.querySelector('#sCid').value.trim(); await connectGoogle(); renderSettings(); };
   b.querySelector('#sDisc')?.addEventListener('click', () => { G.disconnect(); renderSettings(); });
-  b.querySelector('#sSync').onclick = async () => { if (!G.isConnected()) await connectGoogle(); await syncNow(); renderSettings(); };
+  b.querySelector('#sSync').onclick = async () => { if (L.handle && !L.ready) await allowLocal(); if (!G.isConnected() && !L.ready && G.isConfigured()) await connectGoogle(); await syncNow(); renderSettings(); };
+  b.querySelector('#sPick')?.addEventListener('click', async () => { await pickLocal(); renderSettings(); });
+  b.querySelector('#sAllow')?.addEventListener('click', async () => { if (await allowLocal()) await syncNow(); renderSettings(); });
+  b.querySelector('#sForget')?.addEventListener('click', async () => { await forgetLocal(); renderSettings(); });
   b.querySelector('#sNoti').onclick = async () => { await window.Notification?.requestPermission(); renderSettings(); };
   b.querySelector('#sExp').onclick = async () => {
     const data = { app: 'nexus', version: 2, exported: new Date().toISOString(), items: (await items()).map(({ vec, ...i }) => i), chats: await idb.all('chats') };
@@ -774,16 +873,21 @@ async function connectGoogle() {
   try { await G.connect(); toast('Google connected'); syncNow(); return true; }
   catch (e) { toast('Google: ' + e.message, 5000); return false; }
 }
-function updateGoogle(c) { $('googleT').textContent = c ? 'Google: on' : LS.nxGoogleOn ? 'Google: reconnect' : 'Google: off'; if (c) { setSync('ok', 'Synced'); } else setSync('off', G.isConfigured() ? 'Not synced' : 'Offline'); }
+function updateGoogle(c) { $('googleT').textContent = c ? 'Google: on' : LS.nxGoogleOn ? 'Google: reconnect' : 'Google: off'; setSync(...idleLabel()); }
 G.onAuthChange(updateGoogle); updateGoogle(G.isConnected());
 $('googleBtn').onclick = () => (G.isConnected() ? renderSettings() : connectGoogle());
-$('syncBtn').onclick = async () => { if (!G.isConnected()) { if (!(await connectGoogle())) return; } syncNow(); };
+$('syncBtn').onclick = async () => {
+  if (L.handle && !L.ready) await allowLocal();
+  if (!G.isConnected() && !L.ready) { if (L.handle || !G.isConfigured()) { renderSettings(); return; } if (!(await connectGoogle())) return; }
+  syncNow();
+};
 
 /* ============================== start-up ============================== */
 if (G.isConfigured()) G.preload();
-if (G.isConnected()) syncNow();
+await initLocal();
+if (G.isConnected() || L.ready) syncNow();
 setInterval(() => scheduleSync(0), 5 * 6e4);
-document.addEventListener('visibilitychange', () => { if (!document.hidden && G.isConnected()) scheduleSync(500); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden) scheduleSync(500); });
 updateModelLabel();
 if (LS.nxAutoLoad === 'on' && LS.nxModelId) {
   loadModel(MODELS.find((m) => m.id === LS.nxModelId) || { id: LS.nxModelId, dtype: { gpu: 'q4f16', cpu: 'q4' } });

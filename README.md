@@ -59,7 +59,9 @@ Nexus/
 Each note has frontmatter (`nexus_id`, `type`, `created`, `tags: [nexus, memory]`), so it works with Obsidian's search, tags, Dataview and graph view.
 Edit or delete a note in Obsidian and Nexus picks up the change on its next sync. That happens on open, every 5 minutes, or when you tap the cloud icon. You can also add new notes to `Memory/` in Obsidian and Nexus will learn them.
 
-To get that folder into your vault, pick one:
+**Easiest on a Windows or Mac computer (nothing to install):** in Nexus, open Settings → Obsidian vault → **Choose Obsidian vault folder** and pick your vault. Nexus writes the `Nexus/` folder straight into the vault and reads back your edits. Chrome asks you to allow the folder once each time you open Nexus (tap the cloud icon or **Allow access**).
+
+To get the Drive copy into a vault on another device, pick one:
 
 - **Android + PC, simplest:** install the **Remotely Save** plugin in Obsidian and point it at Google Drive. Check the plugin's current terms, because Google Drive support may need its paid tier. Make `Nexus` a folder inside the vault it syncs.
 - **Android, free:** use an Android folder-sync app such as **Autosync for Google Drive** to mirror `Drive/Nexus` into a folder inside your Obsidian vault on the phone.
