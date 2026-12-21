@@ -5,6 +5,7 @@ const SCOPES = [
   'https://www.googleapis.com/auth/gmail.readonly',
   'https://www.googleapis.com/auth/gmail.compose',
   'https://www.googleapis.com/auth/calendar.events',
+  'https://www.googleapis.com/auth/calendar.readonly',
   'https://www.googleapis.com/auth/drive',
   'https://www.googleapis.com/auth/tasks',
 ].join(' ');
@@ -120,10 +121,30 @@ export const gmailDeleteDraft = (draftId) => api(`${G}/drafts/${draftId}`, { met
 
 /* ---------------- Calendar ---------------- */
 const C = 'https://www.googleapis.com/calendar/v3/calendars/primary/events';
+const CAL = 'https://www.googleapis.com/calendar/v3';
+let cals = null;
+export const calCount = () => cals?.length || 1;
+async function calendars() {
+  if (cals) return cals;
+  try {
+    const r = await api(`${CAL}/users/me/calendarList?${qs({ minAccessRole: 'reader', maxResults: 50 })}`);
+    cals = (r.items || []).filter((c) => c.selected !== false && !c.hidden).map((c) => ({ id: c.id, name: c.summaryOverride || c.summary, primary: !!c.primary }));
+  } catch (e) { if (e instanceof NeedsGoogle) throw e; cals = [{ id: 'primary', name: 'Calendar', primary: true }]; }
+  if (!cals.length) cals = [{ id: 'primary', name: 'Calendar', primary: true }];
+  setTimeout(() => (cals = null), 10 * 6e4);
+  return cals;
+}
+// Events from every calendar you show in Google Calendar (not just the main one).
 export async function calList(from, to, q) {
-  const r = await api(`${C}?${qs({ timeMin: from.toISOString(), timeMax: to.toISOString(), singleEvents: true, orderBy: 'startTime', maxResults: 25, q })}`);
-  return (r.items || []).map((e) => ({ id: e.id, title: e.summary || '(busy)', start: new Date(e.start.dateTime || e.start.date), end: new Date(e.end.dateTime || e.end.date),
-    allDay: !e.start.dateTime, where: e.location || '', link: e.htmlLink }));
+  const list = await calendars();
+  const res = await Promise.all(list.map(async (c) => {
+    try {
+      const r = await api(`${CAL}/calendars/${encodeURIComponent(c.id)}/events?${qs({ timeMin: from.toISOString(), timeMax: to.toISOString(), singleEvents: true, orderBy: 'startTime', maxResults: 25, q })}`);
+      return (r.items || []).filter((e) => e.status !== 'cancelled').map((e) => ({ id: e.id, title: e.summary || '(busy)', start: new Date(e.start.dateTime || e.start.date + 'T00:00'), end: new Date(e.end.dateTime || e.end.date + 'T00:00'),
+        allDay: !e.start.dateTime, where: e.location || '', link: e.htmlLink, cal: list.length > 1 && !c.primary ? c.name : '' }));
+    } catch (e) { if (e instanceof NeedsGoogle) throw e; return []; }
+  }));
+  return res.flat().sort((a, b) => a.start - b.start);
 }
 export async function calCreate({ title, start, end, allDay }) {
   const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;

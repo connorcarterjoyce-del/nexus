@@ -47,7 +47,7 @@ function clean(t) {
   return t.replace(/<think>[\s\S]*?(<\/think>|$)/g, '').replace(/^\s+/, '');
 }
 
-async function generate({ rid, messages, max }) {
+async function generate({ rid, messages, max, sample, temperature }) {
   if (!chat) throw new Error('No model loaded');
   stopFlag = false;
   let acc = '';
@@ -61,7 +61,8 @@ async function generate({ rid, messages, max }) {
     callback_function: (t) => { acc += t; send('token', { rid, text: clean(acc) }); if (stopFlag) throw new Error('stopped'); },
   });
   try {
-    const out = await chat(messages, { max_new_tokens: max || 320, do_sample: false, repetition_penalty: 1.1, streamer });
+    const gen = sample ? { do_sample: true, temperature: temperature || 0.7, top_p: 0.9, top_k: 40 } : { do_sample: false };
+    const out = await chat(messages, { max_new_tokens: max || 320, repetition_penalty: 1.15, no_repeat_ngram_size: 0, streamer, ...gen });
     const text = clean(out[0].generated_text.at(-1)?.content ?? acc);
     send('done', { rid, text });
   } catch (e) {
