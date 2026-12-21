@@ -1684,7 +1684,7 @@ async function saveHomeLine() {
 let live = null;
 const canScreen = () => !!navigator.mediaDevices?.getDisplayMedia && !/Android|iPhone|iPad/i.test(navigator.userAgent);
 async function startLive() {
-  if (!gemVoiceOn()) { toast('Live conversation needs a Gemini key (the backups can't do live voice). Add it in Settings → Brain.', 5000); renderSettings(); return; }
+  if (!gemVoiceOn()) { toast('Live conversation needs a Gemini key (the backups can\'t do live voice). Add it in Settings → Brain.', 5000); renderSettings(); return; }
   if (live) return stopLive();
   stopSpeaking(); stopWake(); if (rec) rec.stop();
   document.body.classList.add('live', 'chatting'); $('liveBtn').classList.add('on'); $('camLive').classList.remove('hide'); if (canScreen()) $('screenLive').classList.remove('hide');
