@@ -42,7 +42,7 @@ const db = await new Promise((res, rej) => {
 });
 const tx = (store, mode, fn) => new Promise((res, rej) => {
   const t = db.transaction(store, mode), s = t.objectStore(store); const out = fn(s);
-  t.oncomplete = () => res(out?.result ?? out); t.onerror = () => rej(t.error);
+  t.oncomplete = () => res(out instanceof IDBRequest ? out.result : out); t.onerror = () => rej(t.error);
 });
 const idb = {
   all: (store) => tx(store, 'readonly', (s) => s.getAll()),
@@ -215,6 +215,8 @@ async function syncDrive() {
       Object.assign(l, { deleted: true, driveId: null, dirty: false, ldirty: true }); await idb.put('items', l);
     }
   }
+  const prev0 = await kv.get('profileNote');
+  if (prev0?.id) { try { await absorbOwn(await G.vaultRead(prev0.id)); } catch {} }
   const prof = await profileNote();
   const prev = await kv.get('profileNote');
   if (!(prev?.id && prev.hash === prof.hash)) { const r = await G.vaultWrite({ id: prev?.id, sub: null, name: prof.name, text: prof.text }); await kv.set('profileNote', { id: r.id, hash: prof.hash }); }
@@ -317,6 +319,7 @@ async function syncLocal() {
     }
   }
   const root = await lDir(nexusFolder());
+  try { const fh = await root.getFileHandle(`About ${name()}.md`); await absorbOwn(await (await fh.getFile()).text()); } catch {}
   const prof = await profileNote(), pk = await kv.get('lprofile');
   if (pk !== prof.hash) { await lWrite(root, prof.name, prof.text); await kv.set('lprofile', prof.hash); }
   const j = await journalNote();
@@ -347,11 +350,17 @@ async function pickLocal() {
 async function forgetLocal() { L.handle = null; L.ready = false; await idb.del('kv', 'vaultHandle'); setSync(...idleLabel()); }
 const idbKeys = () => tx('kv', 'readonly', (s) => s.getAllKeys());
 
+const OWN_HEAD = '## In my own words';
+// Pick up anything Connor wrote under "In my own words" in the About file (Obsidian edits flow back).
+function ownSection(text) { const i = (text || '').indexOf(OWN_HEAD); if (i < 0) return null; return text.slice(i + OWN_HEAD.length).replace(/^\s*_Write anything here[^\n]*_\s*/, '').trim(); }
+async function absorbOwn(text) { const o = ownSection(text); if (o !== null && o !== ((await kv.get('aboutOwn')) || '')) await kv.set('aboutOwn', o); }
 async function profileNote() {
   const mem = (await items('memory')).sort((a, b) => a.created - b.created);
+  const own = (await kv.get('aboutOwn')) || '';
   const text = `---\ntags: [nexus]\nupdated: ${new Date().toISOString()}\n---\n# About ${name()}\n\nEverything Nexus has remembered. Edit or delete the notes in **Memory/** and Nexus will pick up the change.\n\n` +
-    mem.map((m) => `- ${m.body.replace(/\n/g, ' ')} — [[Memory/${(m.lfile || fileName(m)).replace(/\.md$/, '')}|note]]`).join('\n') + '\n';
-  return { name: `About ${name()}.md`, text, hash: name() + ':' + mem.map((m) => m.id + m.updated).join('|') };
+    mem.map((m) => `- ${m.body.replace(/\n/g, ' ')} — [[Memory/${(m.lfile || fileName(m)).replace(/\.md$/, '')}|note]]`).join('\n') +
+    `\n\n${OWN_HEAD}\n_Write anything here: Nexus keeps this section and reads it as facts about you._\n${own}\n`;
+  return { name: `About ${name()}.md`, text, hash: name() + ':' + mem.map((m) => m.id + m.updated).join('|') + ':' + own.length + own.slice(-40) };
 }
 async function journalNote() {
   const today = new Date().toLocaleDateString('en-CA');
@@ -909,6 +918,7 @@ Using tools:
 
 What you already know about ${name()}:
 ${mem || '(nothing yet)'}
+${(await kv.get('aboutOwn')) ? `\nIn ${name()}'s own words (from his About note):\n${(await kv.get('aboutOwn')).slice(0, 3000)}` : ''}
 ${rem ? `\nUpcoming reminders:\n${rem}` : ''}`;
 }
 
@@ -1182,7 +1192,12 @@ function bestVoice() {
     || v.find((x) => x.lang === 'en-GB' && /natural|online|google/i.test(x.name)) || v.find((x) => x.lang === 'en-GB') || v[0] || null;
 }
 const kokoroOk = () => LS.nxKokoroSlow !== '1';
-const speaker = () => { const s = LS.nxSpeaker || ''; if (s.startsWith('kokoro:') && kokoroOk()) return s; if (s && !s.startsWith('kokoro:')) return s; return bestVoice()?.name || 'kokoro:bf_emma'; };
+const speaker = () => {
+  const s = LS.nxSpeaker || '';
+  if (s.startsWith('gemini:')) return gemOn() ? s : bestVoice()?.name || '';
+  if (s.startsWith('kokoro:') && kokoroOk()) return s; if (s && !s.startsWith('kokoro:')) return s;
+  return gemOn() ? 'gemini:' + (dry() || /formal/i.test(style()) ? 'Charon' : 'Sulafat') : bestVoice()?.name || 'kokoro:bf_emma';
+};
 const updateVoice = () => ($('voiceT').textContent = voiceOn ? 'Voice on' : 'Voice off');
 updateVoice();
 $('voiceBtn').onclick = () => { voiceOn = !voiceOn; LS.nxVoice = voiceOn ? 'on' : 'off'; updateVoice(); if (!voiceOn) stopSpeaking(); };
@@ -1195,7 +1210,7 @@ function speechText(t) {
   return (t || '').replace(/https?:\/\/\S+/g, 'the link').replace(/[*_#`>•]/g, ' ').replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}]/gu, '')
     .replace(/\s+—\s+/g, ', ').replace(/(\d{1,2}):00\b/g, '$1 o\'clock').replace(/\n+/g, '. ').replace(/\s{2,}/g, ' ').replace(/\.\s*\./g, '.').trim().slice(0, 900);
 }
-const sentences = (t) => (t.match(/[^.!?]+[.!?]+["')]?|[^.!?]+$/g) || [t]).map((x) => x.trim()).filter(Boolean)
+const sentences = (t) => (t.match(/[\s\S]*?[.!?…]+["')]?(?=\s|$)|[\s\S]+$/g) || [t]).map((x) => x.trim()).filter(Boolean)
   .reduce((acc, x) => { const l = acc[acc.length - 1]; if (l && (l.length < 40 || x.length < 12)) acc[acc.length - 1] = l + ' ' + x; else acc.push(x); return acc; }, []);
 
 const tts = { w: null, ready: false, loading: false, pending: new Map(), id: 0, ctx: null, gen: 0, playing: null };
@@ -1227,11 +1242,49 @@ function stopSpeaking() {
 }
 let lastInputVoice = false;
 function doneSpeaking() { setStatus('ready'); setTimeout(startWake, 600); if (LS.nxHands === 'on' && lastInputVoice && !rec) setTimeout(() => !busy && !rec && startListening(), 350); }
+/* ---------- Gemini voices: very human, work in the browser and the Android app ---------- */
+const GEMINI_VOICES = [['Charon', 'male, calm'], ['Orus', 'male, firm'], ['Iapetus', 'male, clear'], ['Algieba', 'male, smooth'], ['Puck', 'male, upbeat'], ['Sulafat', 'female, warm'], ['Kore', 'female, firm'], ['Aoede', 'female, breezy'], ['Leda', 'female, youthful'], ['Despina', 'female, smooth']];
+const ttsCool = {};
+async function ttsModels() {
+  const c = await gemModels().catch(() => null);
+  let list = [];
+  try { const j = await (await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=200', { headers: { 'x-goog-api-key': gemKey() } })).json(); list = (j.models || []).map((m) => m.name.replace('models/', '')).filter((n) => /tts/.test(n) && !/pro|lite/.test(n)); } catch {}
+  const ver = (n) => parseFloat((n.match(/gemini-(\d+(?:\.\d+)?)/) || [])[1] || 0);
+  list.sort((a, b) => ver(b) - ver(a)); if (!list.length) list = ['gemini-2.5-flash-preview-tts'];
+  return list;
+}
+let ttsList = null;
+const TTS_STYLE = { 'Dry British humour': 'a calm, warm, quietly witty British butler', 'Warm and friendly': 'a warm, friendly British assistant', 'Straight to the point': 'a crisp, efficient British assistant', 'Calm and formal': 'a calm, polished British executive assistant' };
+async function geminiSpeech(text, voice) {
+  ttsList = ttsList || await ttsModels();
+  for (const m of ttsList.filter((x) => !(ttsCool[x] > Date.now()))) {
+    const ctl = new AbortController(); const timer = setTimeout(() => ctl.abort(), 12000);
+    try {
+      const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}:generateContent`, { signal: ctl.signal, method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': gemKey() },
+        body: JSON.stringify({ contents: [{ parts: [{ text: `Read this aloud naturally, like ${TTS_STYLE[style()] || 'a friendly British assistant'} talking to ${name()}, with a British English accent. Read the words exactly as written:\n\n${text}` }] }],
+          generationConfig: { responseModalities: ['AUDIO'], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voice } } } } }) });
+      if (!r.ok) { ttsCool[m] = Date.now() + (r.status === 429 ? 15 : 5) * 6e4; continue; }
+      const p = (await r.json()).candidates?.[0]?.content?.parts?.find((x) => x.inlineData)?.inlineData; if (!p) continue;
+      const bytes = Uint8Array.from(atob(p.data), (ch) => ch.charCodeAt(0));
+      if (/wav|mpeg|mp3|ogg/i.test(p.mimeType)) { const ab = await tts.ctx.decodeAudioData(bytes.buffer); return { buffer: ab }; }
+      const rate = +(p.mimeType.match(/rate=(\d+)/) || [])[1] || 24000, i16 = new Int16Array(bytes.buffer, 0, bytes.length >> 1), pcm = new Float32Array(i16.length);
+      for (let i = 0; i < i16.length; i++) pcm[i] = i16[i] / 32768;
+      return { pcm, rate };
+    } catch (e) { ttsCool[m] = Date.now() + 2 * 6e4; } finally { clearTimeout(timer); }
+  }
+  throw new Error('Gemini voice unavailable');
+}
+function playAny(a, gen) {
+  if (!a.buffer) return playPCM(a, gen);
+  return new Promise((res) => { if (gen !== tts.gen || !tts.ctx) return res(); const src = tts.ctx.createBufferSource(); src.buffer = a.buffer; src.connect(tts.ctx.destination); src.onended = res; tts.playing = src; src.start(); });
+}
+
 // Speaks text as it arrives: complete sentences are queued while Gemini is still writing.
 function speakStream() {
   if (!voiceOn) return { push() {}, end() {} };
   stopSpeaking(); const gen = tts.gen, sp = speaker();
-  const natural = sp.startsWith('kokoro:') && kokoroOk() && tts.ctx && (tts.ready || (loadNatural(), false));
+  const gem = sp.startsWith('gemini:') && tts.ctx && gemOn(); let gemFailed = false;
+  const natural = !gem && sp.startsWith('kokoro:') && kokoroOk() && tts.ctx && (tts.ready || (loadNatural(), false));
   const v = voices(), chosen = v.find((x) => x.name === sp) || bestVoice();
   let spoken = 0, ended = false, queue = [], running = false, lastFull = '';
   const voiceId = sp.slice(7);
@@ -1246,6 +1299,22 @@ function speakStream() {
   };
   async function pump() {
     if (running) return; running = true;
+    if (gem) { // Gemini voice: first sentence straight away, the rest in one go (fewer, faster requests)
+      let first = true, next = null;
+      while (gen === tts.gen && !gemFailed) {
+        if (!queue.length && !next) { if (ended) break; await sleep(60); continue; }
+        if (!first && !ended && !next) { await sleep(60); continue; }
+        let cur = next; next = null;
+        if (!cur) { const text = (first ? [queue.shift()] : queue.splice(0)).map((x) => x.t).join(' '); cur = geminiSpeech(text, sp.slice(7)).catch(() => { gemFailed = true; return { fail: text }; }); }
+        first = false; setStatus('speak', 'Speaking');
+        if (ended && queue.length) { const rest = queue.splice(0).map((x) => x.t).join(' '); next = geminiSpeech(rest, sp.slice(7)).catch(() => ({ fail: rest })); } // prepare the rest while this plays
+        const a = await cur; if (gen !== tts.gen) break;
+        if (a.fail) { gemFailed = true; queue.unshift({ t: a.fail }); if (next) { const n = await next; if (n.fail) queue.push({ t: n.fail }); next = null; } break; }
+        await playAny(a, gen);
+      }
+      if (!gemFailed) { running = false; if (gen === tts.gen) doneSpeaking(); return; }
+      toast('Gemini voice is busy, using the built-in voice for now.', 4000);
+    }
     while (gen === tts.gen) {
       if (!queue.length) { if (ended) break; await sleep(60); continue; }
       const item = prep(queue.shift()); if (queue[0]) prep(queue[0]); // synthesise the next sentence while this one plays
@@ -1456,6 +1525,7 @@ function renderSettings() {
     <div class="sec">Voice</div>
     <label class="tg">Speak replies<input type="checkbox" id="sVoice" ${voiceOn ? 'checked' : ''}></label>
     <div class="row"><select class="field" id="sSpk">
+      ${gemOn() ? `<optgroup label="Gemini voices (most human; work in the app and online)">${GEMINI_VOICES.map(([v, d]) => `<option value="gemini:${v}" ${speaker() === 'gemini:' + v ? 'selected' : ''}>${v} (${d})</option>`).join('')}</optgroup>` : ''}
       <optgroup label="Built-in voices on this device (instant)">${vs.map((v) => `<option value="${esc(v.name)}" ${v.name === speaker() ? 'selected' : ''}>${esc(v.name)}</option>`).join('')}</optgroup>
       <optgroup label="Downloaded voices (≈90 MB once; can be slow on older laptops)">${NATURAL.map(([id, n]) => `<option value="kokoro:${id}" ${speaker() === 'kokoro:' + id ? 'selected' : ''}>${n} (${id[1] === 'f' ? 'female' : 'male'})</option>`).join('')}</optgroup>
     </select><button class="btn" id="sTest">Test</button></div>
@@ -1471,7 +1541,7 @@ function renderSettings() {
   `);
   const save = (id, key, fn) => (b.querySelector(id).onchange = (e) => { LS[key] = e.target.value.trim(); fn?.(); });
   save('#sName', 'nxName', tick); save('#sStyle', 'nxStyle'); save('#sSpk', 'nxSpeaker', () => { if (LS.nxSpeaker.startsWith('kokoro:')) { LS.removeItem('nxKokoroSlow'); unlockAudio(); loadNatural(); } });
-  b.querySelector('#sTest').onclick = () => { unlockAudio(); const was = voiceOn; voiceOn = true; speak(`Hello ${name()}, this is how I sound.`); voiceOn = was; };
+  b.querySelector('#sTest').onclick = () => { unlockAudio(); LS.nxSpeaker = b.querySelector('#sSpk').value; const was = voiceOn; voiceOn = true; speak(`Hello ${name()}, this is how I sound.`); voiceOn = was; };
   b.querySelector('#sSpeed').onchange = (e) => (LS.nxSpeed = e.target.value);
   b.querySelector('#sWake').onchange = (e) => { LS.nxWake = e.target.checked ? 'on' : 'off'; if (e.target.checked) { unlockAudio(); startWake(); } else { wakeWant = false; stopWake(); } };
   b.querySelector('#sNudge').onchange = (e) => (LS.nxNudges = e.target.checked ? 'on' : 'off');
