@@ -1159,7 +1159,14 @@ $('wxBtn').onclick = $('mWx').onclick = () => ask("What's the weather today?");
 // Natural voices: Kokoro (free neural TTS from Hugging Face, runs on this device). Browser voices are the fallback.
 const NATURAL = [['bf_emma', 'Emma'], ['bf_isabella', 'Isabella'], ['bf_alice', 'Alice'], ['bf_lily', 'Lily'], ['bm_george', 'George'], ['bm_lewis', 'Lewis'], ['bm_daniel', 'Daniel'], ['bm_fable', 'Fable']];
 let voiceOn = LS.nxVoice !== 'off';
-const speaker = () => LS.nxSpeaker || 'kokoro:bf_emma';
+// Best built-in voice: Microsoft/Google "Natural" British voices are excellent and instant.
+function bestVoice() {
+  const v = voices(); const male = dry() || /formal/i.test(style());
+  return v.find((x) => x.lang === 'en-GB' && /natural|online/i.test(x.name) && (male ? /ryan|thomas|george|male/i : /sonia|libby|maisie|female/i).test(x.name))
+    || v.find((x) => x.lang === 'en-GB' && /natural|online|google/i.test(x.name)) || v.find((x) => x.lang === 'en-GB') || v[0] || null;
+}
+const kokoroOk = () => LS.nxKokoroSlow !== '1';
+const speaker = () => { const s = LS.nxSpeaker || ''; if (s.startsWith('kokoro:') && kokoroOk()) return s; if (s && !s.startsWith('kokoro:')) return s; return bestVoice()?.name || 'kokoro:bf_emma'; };
 const updateVoice = () => ($('voiceT').textContent = voiceOn ? 'Voice on' : 'Voice off');
 updateVoice();
 $('voiceBtn').onclick = () => { voiceOn = !voiceOn; LS.nxVoice = voiceOn ? 'on' : 'off'; updateVoice(); if (!voiceOn) stopSpeaking(); };
@@ -1208,12 +1215,19 @@ function doneSpeaking() { setStatus('ready'); setTimeout(startWake, 600); if (LS
 function speakStream() {
   if (!voiceOn) return { push() {}, end() {} };
   stopSpeaking(); const gen = tts.gen, sp = speaker();
-  const natural = sp.startsWith('kokoro:') && tts.ctx && (tts.ready || (loadNatural(), false));
-  const v = voices(), chosen = natural ? null : v.find((x) => x.name === sp) || v[0] || null;
+  const natural = sp.startsWith('kokoro:') && kokoroOk() && tts.ctx && (tts.ready || (loadNatural(), false));
+  const v = voices(), chosen = v.find((x) => x.name === sp) || bestVoice();
   let spoken = 0, ended = false, queue = [], running = false, lastFull = '';
   const voiceId = sp.slice(7);
   const enqueue = (t) => { const c = speechText(t); if (!c) return; for (const x of sentences(c)) queue.push({ t: x }); pump(); };
-  const prep = (item) => { if (natural && tts.ready && !item.a) item.a = synth(item.t, voiceId); return item; };
+  let slow = false;
+  const prep = (item) => {
+    if (natural && !slow && tts.ready && kokoroOk() && !item.a) {
+      item.a = Promise.race([synth(item.t, voiceId), sleep(10000).then(() => { throw new Error('slow'); })])
+        .catch((e) => { if (e.message === 'slow' && !slow) { slow = true; LS.nxKokoroSlow = '1'; toast(`The downloaded voice is too slow on this device, so I've switched to ${bestVoice()?.name?.replace(/ - .*/, '') || 'the built-in voice'}.`, 6000); } throw e; });
+    }
+    return item;
+  };
   async function pump() {
     if (running) return; running = true;
     while (gen === tts.gen) {
@@ -1235,7 +1249,8 @@ function speakStream() {
   };
 }
 async function speak(text) { if (!voiceOn || !text) return; const s2 = speakStream(); s2.end(text); }
-if (voiceOn && speaker().startsWith('kokoro:') && LS.nxNaturalLoaded) loadNatural(); // already downloaded before: warm it up
+if (voiceOn && speaker().startsWith('kokoro:') && LS.nxNaturalLoaded && kokoroOk()) loadNatural();
+if (window.speechSynthesis) speechSynthesis.onvoiceschanged = () => {}; // make Chrome load its voice list early // already downloaded before: warm it up
 
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition; let rec = null;
 function startListening() {
@@ -1425,8 +1440,8 @@ function renderSettings() {
     <div class="sec">Voice</div>
     <label class="tg">Speak replies<input type="checkbox" id="sVoice" ${voiceOn ? 'checked' : ''}></label>
     <div class="row"><select class="field" id="sSpk">
-      <optgroup label="Natural British voices (free, on-device, ≈90 MB once)">${NATURAL.map(([id, n]) => `<option value="kokoro:${id}" ${speaker() === 'kokoro:' + id ? 'selected' : ''}>${n} (${id[1] === 'f' ? 'female' : 'male'})</option>`).join('')}</optgroup>
-      <optgroup label="Built-in voices on this device">${vs.map((v) => `<option value="${esc(v.name)}" ${v.name === speaker() ? 'selected' : ''}>${esc(v.name)}</option>`).join('')}</optgroup>
+      <optgroup label="Built-in voices on this device (instant)">${vs.map((v) => `<option value="${esc(v.name)}" ${v.name === speaker() ? 'selected' : ''}>${esc(v.name)}</option>`).join('')}</optgroup>
+      <optgroup label="Downloaded voices (≈90 MB once; can be slow on older laptops)">${NATURAL.map(([id, n]) => `<option value="kokoro:${id}" ${speaker() === 'kokoro:' + id ? 'selected' : ''}>${n} (${id[1] === 'f' ? 'female' : 'male'})</option>`).join('')}</optgroup>
     </select><button class="btn" id="sTest">Test</button></div>
     <div class="row"><span class="small" style="min-width:90px">Speed</span><input type="range" id="sSpeed" min="0.8" max="1.3" step="0.05" value="${LS.nxSpeed || 1}" style="flex:1;accent-color:var(--accent)"></div>
     <label class="tg">"Hey Nexus" wake word while the app is open (uses the microphone)<input type="checkbox" id="sWake" ${LS.nxWake === 'on' ? 'checked' : ''}></label>
@@ -1439,7 +1454,7 @@ function renderSettings() {
     <div class="row"><button class="btn" id="sExp">Export backup</button><label class="btn">Import backup<input type="file" id="sImp" accept=".json" hidden></label><button class="btn danger" id="sWipe">Erase everything</button></div>
   `);
   const save = (id, key, fn) => (b.querySelector(id).onchange = (e) => { LS[key] = e.target.value.trim(); fn?.(); });
-  save('#sName', 'nxName', tick); save('#sStyle', 'nxStyle'); save('#sSpk', 'nxSpeaker', () => { if (speaker().startsWith('kokoro:')) { unlockAudio(); loadNatural(); } });
+  save('#sName', 'nxName', tick); save('#sStyle', 'nxStyle'); save('#sSpk', 'nxSpeaker', () => { if (LS.nxSpeaker.startsWith('kokoro:')) { LS.removeItem('nxKokoroSlow'); unlockAudio(); loadNatural(); } });
   b.querySelector('#sTest').onclick = () => { unlockAudio(); const was = voiceOn; voiceOn = true; speak(`Hello ${name()}, this is how I sound.`); voiceOn = was; };
   b.querySelector('#sSpeed').onchange = (e) => (LS.nxSpeed = e.target.value);
   b.querySelector('#sWake').onchange = (e) => { LS.nxWake = e.target.checked ? 'on' : 'off'; if (e.target.checked) { unlockAudio(); startWake(); } else { wakeWant = false; stopWake(); } };
